@@ -14,12 +14,14 @@ const { extractSelectedPdfPages } = require('./lib/pdf-selected-pages')
 const { createCoursewareSummary } = require('./lib/courseware-summary')
 const { AIResultCache } = require('./lib/ai-result-cache')
 const { GenerationProgress } = require('./lib/generation-progress')
+const { DatabaseHealth } = require('./lib/database-health')
 const { normalizeAIProviderError } = require('./lib/ai-provider-error')
 const {
   isCompactFeedbackEligible, buildCompactFeedbackInstructions,
   getCompactFeedbackSchema, expandCompactFeedbackResponse
 } = require('./lib/compact-feedback')
 const coursewareSummaryCache = new AIResultCache()
+const databaseHealth = new DatabaseHealth()
 require('dotenv').config()
 
 const app = express()
@@ -104,12 +106,15 @@ const generationRequestCache = new Map()
 app.use(express.json({ limit: '1mb' }))
 app.use(express.static(path.join(__dirname, 'public')))
 
-app.get('/api/health', (req, res) => {
+app.get('/api/health', async (req, res) => {
+  if (DATABASE_URL) await databaseHealth.check(databasePool)
   const aiConfig = getAIConfig()
   const session = getAccessSession(req)
+  const storage = getStorageStatus()
+  const ready = !DATABASE_URL || storage.databaseConnected
 
-  res.json({
-    ok: true,
+  res.status(ready ? 200 : 503).json({
+    ok: ready,
     revision: SERVER_REVISION,
     provider: aiConfig.provider,
     hasApiKey: Boolean(aiConfig.apiKey),
@@ -119,7 +124,7 @@ app.get('/api/health', (req, res) => {
     accessRequired: isAccessRequired(),
     authenticated: Boolean(session),
     dailyLimit: getSessionDailyLimit(session),
-    storage: getStorageStatus(),
+    storage,
     user: session ? getSafeSessionUser(session) : null,
     usage: session ? getUsageInfoForSession(session) : null
   })
@@ -605,11 +610,17 @@ app.post('/api/generate-feedback', requireAccessMiddleware, upload.fields([
     const pdfPageImages = getUploadedFiles(req, 'pdfPageImage')
     const payload = parsePayload(req.body.payload)
     const requestCacheKey = getGenerationRequestCacheKey(session, payload)
+    const requestFingerprint = requestCacheKey ? getGenerationRequestFingerprint(payload, {
+      courseware: coursewareFiles, exitTest: exitTestFile ? [exitTestFile] : [], pdfPageImage: pdfPageImages
+    }) : ''
     const aiConfig = getAIConfig()
 
     cleanupGenerationRequestCache()
     const cachedRequest = requestCacheKey ? generationRequestCache.get(requestCacheKey) : null
     if (cachedRequest) {
+      if (cachedRequest.fingerprint !== requestFingerprint) {
+        throw Object.assign(new Error('同一生成请求的内容已改变，请重新点击生成以使用新内容'), { code: 'GENERATION_REQUEST_CONFLICT' })
+      }
       if (aiConfig.apiKey) responseHeartbeat = startJsonHeartbeat(res, { events: payload.supportsGenerationProgress === true })
       if (responseHeartbeat?.events && cachedRequest.progress) {
         unsubscribeProgress = cachedRequest.progress.subscribe((snapshot) => writeGenerationProgress(res, snapshot))
@@ -633,11 +644,6 @@ app.post('/api/generate-feedback', requireAccessMiddleware, upload.fields([
       return
     }
 
-    const storedMaterialFile = !coursewareFiles.length && payload.materialId
-      ? await getStoredMaterialFile(session, payload.materialId)
-      : null
-    validatePayload(payload, Boolean(coursewareFiles.length || storedMaterialFile))
-
     const progress = new GenerationProgress()
     if (aiConfig.apiKey) responseHeartbeat = startJsonHeartbeat(res, { events: payload.supportsGenerationProgress === true })
     if (responseHeartbeat?.events) {
@@ -645,20 +651,30 @@ app.post('/api/generate-feedback', requireAccessMiddleware, upload.fields([
       res.once('close', unsubscribeProgress)
     }
 
-    const generationPromise = generateFeedbackResult({
-      payload,
-      coursewareFiles,
-      storedMaterialFile,
-      exitTestFile,
-      pdfPageImages,
-      aiConfig,
-      usageClientId,
-      usageInfo,
-      onProgress: (snapshot) => progress.publish(snapshot)
+    // Reserve this logical request before any asynchronous material lookup.
+    // A reconnect while the database is loading a textbook must share the same
+    // work and usage charge, just like a reconnect during AI generation.
+    const generationPromise = Promise.resolve().then(async () => {
+      const storedMaterialFile = !coursewareFiles.length && payload.materialId
+        ? await getStoredMaterialFile(session, payload.materialId)
+        : null
+      validatePayload(payload, Boolean(coursewareFiles.length || storedMaterialFile))
+      return generateFeedbackResult({
+        payload,
+        coursewareFiles,
+        storedMaterialFile,
+        exitTestFile,
+        pdfPageImages,
+        aiConfig,
+        usageClientId,
+        usageInfo,
+        onProgress: (snapshot) => progress.publish(snapshot)
+      })
     })
     if (requestCacheKey) {
       generationRequestCache.set(requestCacheKey, {
         promise: generationPromise,
+        fingerprint: requestFingerprint,
         progress,
         createdAt: Date.now(),
         settledAt: null
@@ -676,7 +692,7 @@ app.post('/api/generate-feedback', requireAccessMiddleware, upload.fields([
     console.error(error)
     sendJsonResult(res, {
       error: getUserFacingError(error)
-    }, responseHeartbeat, 400)
+    }, responseHeartbeat, error.code === 'GENERATION_REQUEST_CONFLICT' ? 409 : 400)
   } finally {
     if (unsubscribeProgress) {
       unsubscribeProgress()
@@ -729,16 +745,29 @@ async function generateFeedbackResult(input) {
     // new client contract before returning a partial success to the browser.
     throw new Error('当前页面版本过旧，无法显示部分完成结果。请先保存录入，再刷新页面后重新生成')
   }
-  const nextUsage = generation.partial ? usageInfo : await incrementUsage(usageClientId, usageInfo.limit, usageInfo.unlimited)
   const completedIds = new Set(generation.feedbacks.map((item) => item.studentId))
   const completedStudents = payload.students.filter((student) => completedIds.has(student.id))
   assertCompleteFeedbacks(generation.feedbacks, completedStudents)
+  const feedbacks = normalizeFeedbacks(generation.feedbacks, completedStudents, payload)
   const debug = buildDebugSummary(payload, preparedCourseware)
   if (preparedCourseware && preparedCourseware.summaryStats) {
     debug.coursewareSummary = preparedCourseware.summaryStats
   }
   debug.aiBatchCount = generation.batchCount
   debug.aiFailedBatchCount = generation.failedBatchCount
+  let nextUsage = usageInfo
+  let warning = ''
+  if (!generation.partial) {
+    try {
+      nextUsage = await incrementUsage(usageClientId, usageInfo.limit, usageInfo.unlimited)
+    } catch (error) {
+      // incrementUsage updates memory before persisting. Preserve that count
+      // and the completed result so a reconnect does not generate or charge again.
+      console.error('Completed feedback usage could not be persisted', error)
+      nextUsage = getUsageInfo(usageClientId, usageInfo.limit, usageInfo.unlimited)
+      warning = '反馈已完成，但用量记录暂未同步到存储；请先保存反馈，无需重新生成。'
+    }
+  }
 
   return {
     provider: aiConfig.provider,
@@ -748,7 +777,8 @@ async function generateFeedbackResult(input) {
     partial: Boolean(generation.partial),
     failedStudents: generation.failedStudents || [],
     ...(generation.partial ? { message: `已完成 ${completedStudents.length}/${payload.students.length} 位学生的反馈，未完成的可单独补试` } : {}),
-    feedbacks: normalizeFeedbacks(generation.feedbacks, completedStudents, payload)
+    ...(warning ? { warning } : {}),
+    feedbacks
   }
 }
 
@@ -756,6 +786,32 @@ function getGenerationRequestCacheKey(session, payload = {}) {
   const requestId = trim(payload.generationRequestId).slice(0, 120)
   if (!requestId || !/^[A-Za-z0-9_-]+$/.test(requestId)) return ''
   return `${getUsageClientId(session)}:${requestId}`
+}
+
+function getGenerationRequestFingerprint(payload, files = {}) {
+  const {
+    generationRequestId, supportsGenerationProgress, supportsPartialFeedback,
+    ...teachingInput
+  } = payload || {}
+  const hash = crypto.createHash('sha256').update(serializeGenerationInput(teachingInput))
+  for (const field of ['courseware', 'exitTest', 'pdfPageImage']) {
+    const uploads = Array.isArray(files[field]) ? files[field] : []
+    hash.update(JSON.stringify([field, uploads.length]))
+    for (const file of uploads) {
+      const buffer = file.buffer || Buffer.alloc(0)
+      hash.update(JSON.stringify([file.originalname || '', file.mimetype || '', buffer.length]))
+      hash.update(buffer)
+    }
+  }
+  return hash.digest('hex')
+}
+
+function serializeGenerationInput(value) {
+  if (Array.isArray(value)) return `[${value.map(serializeGenerationInput).join(',')}]`
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${serializeGenerationInput(value[key])}`).join(',')}}`
+  }
+  return JSON.stringify(value)
 }
 
 function markGenerationRequestSettled(requestCacheKey) {
@@ -1090,11 +1146,15 @@ function createDatabasePool() {
     throw new Error('已配置 DATABASE_URL，但缺少 pg 依赖。请重新部署以安装数据库依赖。')
   }
 
-  return new Pool({
+  const pool = new Pool({
     connectionString: DATABASE_URL,
+    connectionTimeoutMillis: 5000,
     ssl: {
       rejectUnauthorized: false
     }
+  })
+  return databaseHealth.watchPool(pool, () => {
+    console.error('Database connection interrupted; availability will be checked again')
   })
 }
 
@@ -1147,7 +1207,8 @@ function getStorageStatus() {
   return {
     mode: databasePool ? 'database' : 'file',
     databaseConfigured: Boolean(DATABASE_URL),
-    databaseConnected: Boolean(databasePool),
+    databaseConnected: Boolean(databasePool) && databaseHealth.getStatus().connected,
+    databaseCheckedAt: databasePool ? databaseHealth.getStatus().checkedAt : null,
     dataDir: DATA_DIR,
     persistent: databasePool ? true : DATA_DIR !== LEGACY_DATA_DIR
   }
@@ -3463,14 +3524,23 @@ function buildFeedbackBatchPayload(payload, students) {
   if (payload.feedbackScope === 'class') return { ...payload, students }
   const studentIds = new Set(students.map((student) => trim(student && student.id)).filter(Boolean))
   const studentNames = new Set(students.map((student) => trim(student && student.name)).filter(Boolean))
+  const rosterNameCounts = new Map()
+  for (const student of Array.isArray(payload.students) ? payload.students : students) {
+    const name = trim(student && student.name)
+    if (name) rosterNameCounts.set(name, (rosterNameCounts.get(name) || 0) + 1)
+  }
   const exitTest = payload.exitTest && typeof payload.exitTest === 'object'
     ? {
         ...payload.exitTest,
         students: Array.isArray(payload.exitTest.students)
-          ? payload.exitTest.students.filter((student) => (
-              studentIds.has(trim(student && student.id))
-              || studentNames.has(trim(student && student.name))
-            ))
+          ? payload.exitTest.students.filter((student) => {
+              const id = trim(student && student.id)
+              if (id) return studentIds.has(id)
+              const name = trim(student && student.name)
+              // Check the full input roster before narrowing the batch. A
+              // same-name classmate must not become unambiguous after splitting.
+              return studentNames.has(name) && rosterNameCounts.get(name) === 1
+            })
           : []
       }
     : null

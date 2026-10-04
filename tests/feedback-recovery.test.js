@@ -57,6 +57,35 @@ test('20 students use the production three-person default and all results come f
   }
 })
 
+test('batching and missing-student recovery never borrow a same-name student’s exit-test grade', async () => {
+  const roster = [
+    { id: 's1', name: '同名学生' }, { id: 's2', name: '唯一学生' },
+    { id: 's3', name: '其他学生' }, { id: 's4', name: '同名学生' }
+  ]
+  const calls = []
+  const api = load(async (payload) => {
+    calls.push({ ids: payload.students.map((student) => student.id), scores: payload.exitTest.students })
+    // Omit s1 once to exercise the real missing-student recovery path too.
+    const returned = payload.students.length > 1 ? payload.students.slice(1) : payload.students
+    return completed(returned.map((student) => itemFor(student)))
+  })
+  const result = await api.requestFeedbacks({
+    students: roster, feedbackScope: 'individual', template: '保留用户自定义模板', lessonTitle: '直线综合',
+    exitTest: { mode: 'score', totalScore: 100, students: [
+      { id: 's4', name: '同名学生', score: 99 },
+      { name: '同名学生', score: 88 },
+      { name: '唯一学生', score: 75 }
+    ] }
+  }, material, config)
+  assert.equal(result.feedbacks.length, 4)
+  assert.equal(result.partial, false)
+  assert.equal(calls.length, 3)
+  assert.deepEqual(calls.find((call) => call.ids.length === 3).scores, [{ name: '唯一学生', score: 75 }])
+  assert.deepEqual(calls.find((call) => call.ids.length === 1 && call.ids[0] === 's4').scores,
+    [{ id: 's4', name: '同名学生', score: 99 }])
+  assert.deepEqual(calls.find((call) => call.ids.length === 1 && call.ids[0] === 's1').scores, [])
+})
+
 for (const failure of ['truncated', 'invalid JSON']) {
   test(`a five-person batch recovers ${failure} by requesting smaller batches`, async () => {
     const calls = []

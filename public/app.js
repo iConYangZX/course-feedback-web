@@ -157,6 +157,8 @@ const state = {
 const els = {}
 const generationProgress = { startedAt: null, timer: null, message: '' }
 const imageReportMathReady = new WeakMap()
+const imageReportMarkup = new WeakMap()
+const imageReportCardSources = new WeakMap()
 let mathTypesetQueue = Promise.resolve()
 
 function createEmptyPaperState() {
@@ -4354,7 +4356,7 @@ function renderResults() {
     els.resultList.innerHTML = active
       ? '<div class="result-empty">正在处理课件，已完成的学生反馈会逐条显示。</div>'
       : '<div class="result-empty">完成录入后点击“AI 生成反馈”。</div>'
-    if (els.imageReportPanel) els.imageReportPanel.classList.add('hidden')
+    renderImageReport()
     return
   }
 
@@ -4365,7 +4367,7 @@ function renderResults() {
     return
   }
 
-  if (els.imageReportPanel) els.imageReportPanel.classList.add('hidden')
+  renderImageReport()
   els.resultList.innerHTML = state.feedbacks.map((item, index) => `
     <article class="result-card">
       <div class="result-head">
@@ -4463,18 +4465,14 @@ function setScoreRateStatisticsVisible(visible) {
 
 function renderImageReport(payload = null) {
   if (!els.imageReportPanel || !els.imageReportPreview) return
-  const previousSheets = typeof els.imageReportPreview.querySelectorAll === 'function'
-    ? Array.from(els.imageReportPreview.querySelectorAll('[data-image-report-sheet]'))
-    : []
-  if (previousSheets.length) queueMathTypeset(() => {
-    if (window.MathJax && window.MathJax.typesetClear) window.MathJax.typesetClear(previousSheets)
-  }).catch(() => {})
 
   const shouldShow = isImageFeedbackMode()
     && state.feedbacks.length
 
   els.imageReportPanel.classList.toggle('hidden', !shouldShow)
   if (!shouldShow) {
+    clearPreviousImageReportMath()
+    imageReportMarkup.delete(els.imageReportPreview)
     els.imageReportPreview.innerHTML = ''
     return
   }
@@ -4506,7 +4504,14 @@ function renderImageReport(payload = null) {
         scope: 'individual'
       }))
 
-  els.imageReportPreview.innerHTML = reportItems.map((item, index) => `
+  const reports = reportItems.map((item, index) => {
+    const sheetMarkup = renderImageReportSheet({
+      item, index: 0, reportDate, reportPayload, lessonTitle, homeworkText, reportScores
+    })
+    return {
+      key: item.studentId ? `student:${item.studentId}` : `class:${reportPayload.classId || reportPayload.className || ''}`,
+      source: sheetMarkup,
+      markup: `
     <div class="image-report-preview-item">
       <div class="image-report-preview-head">
         <div class="image-report-preview-title">
@@ -4515,17 +4520,15 @@ function renderImageReport(payload = null) {
         </div>
         <button class="secondary-button compact-button" data-action="copy-image-report" data-report-index="${index}" type="button">复制图片</button>
       </div>
-      ${renderImageReportSheet({
-        item,
-        index,
-        reportDate,
-        reportPayload,
-        lessonTitle,
-        homeworkText,
-        reportScores
-      })}
+      ${sheetMarkup.replace('id="imageReportSheet"', `id="${index === 0 ? 'imageReportSheet' : `imageReportSheet-${index}`}"`)}
     </div>
-  `).join('')
+  ` }
+  })
+  const markup = reports.map((report) => report.markup).join('')
+  // Status-only progress events must not detach a report currently being copied.
+  if (imageReportMarkup.get(els.imageReportPreview) === markup) return
+  reconcileImageReportCards(els.imageReportPreview, reports, markup)
+  imageReportMarkup.set(els.imageReportPreview, markup)
   if (typeof els.imageReportPreview.querySelectorAll === 'function') {
     els.imageReportPreview.querySelectorAll('[data-image-report-sheet]').forEach((sheet) => {
       prepareImageReportMath(sheet).catch((error) => {
@@ -4533,6 +4536,49 @@ function renderImageReport(payload = null) {
       })
     })
   }
+}
+
+function reconcileImageReportCards(container, reports, markup) {
+  if (typeof container.insertBefore !== 'function') {
+    clearPreviousImageReportMath()
+    container.innerHTML = markup
+    return
+  }
+  const previousCards = Array.from(container.children)
+  const byKey = new Map(previousCards.map((card) => [imageReportCardSources.get(card)?.key, card]))
+  const retained = new Set()
+  reports.forEach((report, index) => {
+    let card = byKey.get(report.key)
+    if (!card || imageReportCardSources.get(card).source !== report.source) {
+      const template = document.createElement('template')
+      template.innerHTML = report.markup.trim()
+      card = template.content.firstElementChild
+      imageReportCardSources.set(card, { key: report.key, source: report.source })
+    }
+    retained.add(card)
+    card.dataset.reportKey = report.key
+    card.querySelector('.image-report-preview-title span').textContent = reports.length > 1 ? `第 ${index + 1} 张` : '图片反馈'
+    card.querySelector('[data-report-index]').dataset.reportIndex = String(index)
+    card.querySelector('[data-image-report-sheet]').id = index === 0 ? 'imageReportSheet' : `imageReportSheet-${index}`
+    if (container.children[index] !== card) container.insertBefore(card, container.children[index] || null)
+  })
+  const removedSheets = []
+  previousCards.forEach((card) => {
+    if (retained.has(card)) return
+    const sheet = card.querySelector('[data-image-report-sheet]')
+    if (sheet) removedSheets.push(sheet)
+    card.remove()
+  })
+  clearPreviousImageReportMath(removedSheets)
+}
+
+function clearPreviousImageReportMath(sheets = null) {
+  const previousSheets = sheets || (typeof els.imageReportPreview.querySelectorAll === 'function'
+    ? Array.from(els.imageReportPreview.querySelectorAll('[data-image-report-sheet]'))
+    : [])
+  if (previousSheets.length) queueMathTypeset(() => {
+    if (window.MathJax && window.MathJax.typesetClear) window.MathJax.typesetClear(previousSheets)
+  }).catch(() => {})
 }
 
 function queueMathTypeset(task) {
@@ -4901,15 +4947,22 @@ async function downloadImageReport() {
   }
 
   const button = els.downloadImageReportBtn
+  if (button && button.disabled) return
   if (button) button.disabled = true
+  const failed = []
+  let exported = 0
   try {
     for (const [index, sheet] of sheets.entries()) {
-      const blob = await renderImageReportBlob(sheet)
       const name = sheet.dataset.reportName || `报告${index + 1}`
-      downloadBlob(blob, `${sanitizeFileName(name)}课程反馈报告.png`)
+      try {
+        const blob = await renderImageReportBlob(sheet)
+        downloadBlob(blob, `${sanitizeFileName(name)}课程反馈报告.png`)
+        exported += 1
+      } catch (error) {
+        failed.push(`${name}（${error.message || '图片导出失败'}）`)
+      }
     }
-  } catch (error) {
-    showToast(error.message || '图片导出失败，请稍后重试')
+    if (failed.length) showToast(`已导出 ${exported} / ${sheets.length} 张。未完成：${failed.join('；')}。可单独复制或重新导出。`)
   } finally {
     if (button) button.disabled = false
   }
@@ -4988,7 +5041,10 @@ async function renderImageReportBlob(sheet) {
     ignoreElements: (element) => element.localName === 'mjx-assistive-mml'
   })
   return new Promise((resolve, reject) => {
-    canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('图片导出失败，请稍后重试')), 'image/png')
+    canvas.toBlob((blob) => {
+      if (!sheet.isConnected) return reject(new Error('报告内容已更新，请重新导出当前报告。'))
+      blob ? resolve(blob) : reject(new Error('图片导出失败，请稍后重试'))
+    }, 'image/png')
   })
 }
 
@@ -5574,15 +5630,28 @@ function renderClassLectureSelect() {
 }
 
 function handleClassLectureChange() {
+  discardGeneratedFeedback()
+  setGenerationStatus(state.generating
+    ? '讲次已切换，上一讲仍在处理中，结束后可生成当前讲次。'
+    : '', state.generating ? 'busy' : '')
+  renderResults()
+}
+
+function discardGeneratedFeedback() {
   state.feedbacks = []
   state.lastGeneratedPayload = null
   state.partialGeneration = null
   state.activeGeneration = null
   state.pendingTeachingApplication = null
   state.debug = null
+}
+
+function invalidateCoursewareFeedback() {
+  if (!state.lastGeneratedPayload && !state.activeGeneration && !state.feedbacks.length) return
+  discardGeneratedFeedback()
   setGenerationStatus(state.generating
-    ? '讲次已切换，上一讲仍在处理中，结束后可生成当前讲次。'
-    : '', state.generating ? 'busy' : '')
+    ? '课件或页码已改变，上一项处理结束后可按新内容生成。'
+    : '课件或页码已改变，请重新生成当前课程的反馈。', state.generating ? 'busy' : 'warning')
   renderResults()
 }
 
@@ -5961,7 +6030,7 @@ async function saveClass() {
 
   state.selectedClassId = classInfo.id
   state.editingClassId = classInfo.id
-  state.feedbacks = []
+  discardGeneratedFeedback()
   persistClasses()
   els.saveClassBtn.disabled = true
   els.saveClassBtn.textContent = '正在同步档案...'
@@ -6006,7 +6075,7 @@ function saveOneProfile() {
 
   state.selectedOneProfileId = profile.id
   state.editingOneProfileId = profile.id
-  state.feedbacks = []
+  discardGeneratedFeedback()
   persistOneProfiles()
   render()
   showToast('学生档案已保存')
@@ -6029,8 +6098,7 @@ function deleteClassById(classId) {
   state.classes = state.classes.filter((item) => item.id !== classInfo.id)
   state.selectedClassId = state.classes[0] ? state.classes[0].id : ''
   state.editingClassId = state.selectedClassId
-  state.feedbacks = []
-  state.debug = null
+  discardGeneratedFeedback()
   persistClasses()
   fillClassForm(getSelectedClass())
   render()
@@ -6054,8 +6122,7 @@ function deleteOneProfileById(profileId) {
   state.oneProfiles = state.oneProfiles.filter((item) => item.id !== profile.id)
   state.selectedOneProfileId = state.oneProfiles[0] ? state.oneProfiles[0].id : ''
   state.editingOneProfileId = state.selectedOneProfileId
-  state.feedbacks = []
-  state.debug = null
+  discardGeneratedFeedback()
   resetOneLesson()
   persistOneProfiles()
   fillOneProfileForm(getSelectedOneProfile())
@@ -6077,6 +6144,7 @@ async function generateFeedback() {
     ? els.exitTestInput.files[0]
     : null
 
+  progressContext = beginGenerationProgress(payload, payload, formData)
   setGenerating(true)
   setGenerationStatus('正在读取课件并准备生成，请保持页面打开。', 'busy')
 
@@ -6089,6 +6157,7 @@ async function generateFeedback() {
         try {
           await appendPdfPreviewData(formData, file, payload, index)
         } catch (error) {
+          if (state.activeGeneration !== progressContext) return
           const item = (state.pdfSelection.items || []).find((entry) => entry.fileKey === getFileKey(file))
           payload.coursewareMeta[index] = {
             fileIndex: index,
@@ -6108,6 +6177,7 @@ async function generateFeedback() {
           clientPdfText: ''
         }
       }
+      if (state.activeGeneration !== progressContext) return
       formData.append('courseware', file)
     }
     els.generateBtn.textContent = 'AI 生成中...'
@@ -6119,8 +6189,9 @@ async function generateFeedback() {
     formData.append('payload', JSON.stringify(payload))
     if (exitTestFile && payload.exitTest) formData.append('exitTest', exitTestFile)
 
-    progressContext = beginGenerationProgress(payload, payload, formData)
-    const { response, data } = await requestFeedbackGeneration(formData, (progress) => applyGenerationProgress(progress, progressContext))
+    const { response, data } = await requestFeedbackGeneration(formData,
+      (progress) => applyGenerationProgress(progress, progressContext),
+      () => state.activeGeneration === progressContext)
     if (state.activeGeneration !== progressContext) return
     validateGenerationResponse(response, data)
     applyGenerationResult(data, payload, payload, formData, progressContext.feedbacks)
@@ -6180,10 +6251,12 @@ function applyGenerationResult(data, requestedPayload, fullPayload, originalForm
     id: createId('pending-teaching'), payload: fullPayload, feedbacks,
     createdAt: Date.now(), applying: false, applied: false
   }
-  if (!failedStudents.length) clearGenerationInstruction()
-  const message = failedStudents.length
+  if (!failedStudents.length && els.generationInstructionInput
+    && els.generationInstructionInput.value.trim() === String(fullPayload.generationInstruction || '').trim()) clearGenerationInstruction()
+  const completionMessage = failedStudents.length
     ? `已完成 ${feedbacks.length} / ${fullPayload.students.length}，还有 ${failedStudents.length} 人未完成。可点击“仅重试未完成”，已完成反馈会保留。`
     : (data.demo ? '已生成演示反馈。' : `反馈已全部生成（${feedbacks.length} 人），可以查看、复制或导出。`)
+  const message = [completionMessage, typeof data.warning === 'string' ? data.warning.trim() : ''].filter(Boolean).join(' ')
   setGenerationStatus(message, failedStudents.length ? 'warning' : 'success')
   renderResults()
   renderImageReport(fullPayload)
@@ -6211,7 +6284,9 @@ async function retryIncompleteFeedbacks() {
   setGenerating(true)
   setGenerationStatus(`正在补试 ${payload.students.length} 名未完成学生，已完成反馈保持不变。`, 'busy')
   try {
-    const { response, data } = await requestFeedbackGeneration(formData, (progress) => applyGenerationProgress(progress, progressContext))
+    const { response, data } = await requestFeedbackGeneration(formData,
+      (progress) => applyGenerationProgress(progress, progressContext),
+      () => state.activeGeneration === progressContext)
     if (state.activeGeneration !== progressContext) return
     validateGenerationResponse(response, data)
     applyGenerationResult(data, payload, partial.payload, partial.formData, progressContext.feedbacks)
@@ -6228,10 +6303,11 @@ async function retryIncompleteFeedbacks() {
   }
 }
 
-async function requestFeedbackGeneration(formData, onProgress) {
+async function requestFeedbackGeneration(formData, onProgress, isCurrent = () => true) {
   let lastError = null
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (!isCurrent()) throw new Error('当前课程已切换，已停止重新连接旧请求。')
     try {
       const { response, data } = await requestAiJson('/api/generate-feedback', {
         method: 'POST',
@@ -6240,7 +6316,7 @@ async function requestFeedbackGeneration(formData, onProgress) {
       return { response, data }
     } catch (error) {
       lastError = error
-      if (attempt > 0 || !isGenerationConnectionError(error)) throw error
+      if (!isCurrent() || attempt > 0 || !isGenerationConnectionError(error)) throw error
       showToast('生成连接中断，正在自动重新连接…')
       await new Promise((resolve) => setTimeout(resolve, 1200))
     }
@@ -6571,7 +6647,7 @@ function setGenerating(isGenerating) {
   els.generateBtn.textContent = isGenerating ? 'AI 生成中...' : 'AI 生成反馈'
   renderPartialFeedbackState()
   renderTeachingApplyBar()
-  if (!isGenerating && els.resultList && els.resultNote && els.copyAllBtn) renderResults()
+  if (els.resultList && els.resultNote && els.copyAllBtn) renderResults()
 }
 
 function clearGenerationInstruction() {
@@ -6610,6 +6686,7 @@ async function handleCoursewareChange() {
   const addedFiles = els.coursewareInput && els.coursewareInput.files
     ? Array.from(els.coursewareInput.files)
     : []
+  if (addedFiles.length) invalidateCoursewareFeedback()
   addCoursewareFiles(addedFiles)
   if (els.coursewareInput) els.coursewareInput.value = ''
   const files = getCoursewareFiles()
@@ -6874,6 +6951,7 @@ function closePdfPageModal() {
 }
 
 function cancelPdfPageSelection() {
+  invalidateCoursewareFeedback()
   state.coursewareFiles = []
   els.coursewareInput.value = ''
   updateFilePicker(els.coursewareInput, els.coursewareFileName)
@@ -6894,6 +6972,7 @@ function confirmPdfPageSelection() {
 }
 
 function selectAllPdfPages() {
+  invalidateCoursewareFeedback()
   const pageCount = state.pdfSelection.pageCount
   state.pdfSelection.selectedPages = Array.from({ length: pageCount }, (item, index) => index + 1)
   state.pdfSelection.selectedLectureIndex = ''
@@ -6902,6 +6981,7 @@ function selectAllPdfPages() {
 }
 
 function clearPdfPages() {
+  invalidateCoursewareFeedback()
   state.pdfSelection.selectedPages = state.pdfSelection.pageCount ? [1] : []
   state.pdfSelection.selectedLectureIndex = ''
   syncActivePdfSelectionItem()
@@ -6910,6 +6990,7 @@ function clearPdfPages() {
 
 function updatePdfPageSelectionFromGrid(event) {
   if (!event.target.matches('[data-pdf-range-field]')) return
+  invalidateCoursewareFeedback()
 
   syncPdfPageRangeInputs()
   renderPdfPageSelection()
@@ -6976,6 +7057,7 @@ function handleCoursewareSelectionChange(event) {
     || event.target.matches('[data-courseware-range]')
     || event.target.matches('[data-courseware-lecture]')
   if (!isRelevantControl) return
+  invalidateCoursewareFeedback()
 
   if (event.target.matches('[data-courseware-include]')) {
     const fileKey = event.target.dataset.coursewareInclude
@@ -7014,6 +7096,7 @@ function handleCoursewareSelectionClick(event) {
 }
 
 function removeCoursewareFile(fileKey) {
+  invalidateCoursewareFeedback()
   state.coursewareFiles = getCoursewareFiles().filter((file) => getFileKey(file) !== fileKey)
   state.pdfSelection.items = (state.pdfSelection.items || []).filter((item) => item.fileKey !== fileKey)
   const active = state.pdfSelection.items.find((item) => item.isPdf)
@@ -7338,6 +7421,7 @@ function renderPdfLecturePicker(selection) {
 }
 
 function applySelectedPdfLecture() {
+  invalidateCoursewareFeedback()
   if (els.pdfLectureSelect.value === '') {
     state.pdfSelection.selectedLectureIndex = ''
     syncActivePdfSelectionItem()

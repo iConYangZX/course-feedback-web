@@ -162,3 +162,118 @@ test('clearing or switching the current results discards the old partial retry s
   assert.equal(h.state.partialGeneration, null)
   assert.equal(h.els.retryIncompleteBtn.classList.contains('hidden'), true)
 })
+
+test('switching context during PDF preparation never submits or restores the old class request', async () => {
+  const h = harness()
+  let finishPdf
+  h.context.appendPdfPreviewData = () => new Promise((resolve) => { finishPdf = resolve })
+  h.context.requestFeedbackGeneration = () => assert.fail('stale PDF preparation must not start AI work')
+  const pending = h.context.generateFeedback()
+  assert.equal(h.state.generating, true)
+  h.context.handleClassLectureChange()
+  finishPdf()
+  await pending
+  assert.equal(h.state.feedbacks.length, 0)
+  assert.equal(h.state.activeGeneration, null)
+  assert.equal(h.state.lastGeneratedPayload, null)
+  assert.equal(h.state.generating, false)
+  assert.equal(h.intervals.size, 0)
+})
+
+test('a completed generation does not erase requirements the teacher edited while waiting', async () => {
+  const h = harness()
+  h.context.requestFeedbackGeneration = async () => {
+    h.els.generationInstructionInput.value = '老师在等待期间填写的新要求'
+    return response({ feedbacks: [feedback(1), feedback(2), feedback(3)] })
+  }
+  await h.context.generateFeedback()
+  assert.equal(h.els.generationInstructionInput.value, '老师在等待期间填写的新要求')
+  assert.equal(h.state.pendingTeachingApplication.payload.generationInstruction, '保留原来的反馈要求')
+})
+
+for (const count of [14, 20]) {
+  test(`${count}-student partial retry keeps every successful identity once and submits only the missing roster`, async () => {
+    const h = harness()
+    h.payload.students = Array.from({ length: count }, (_, index) => ({ id: `s${index + 1}`, name: `合成学生${index + 1}` }))
+    const firstCount = count - 6
+    const requests = []
+    h.context.requestFeedbackGeneration = async (formData) => {
+      const payload = JSON.parse(formData.get('payload'))
+      requests.push(payload)
+      if (requests.length === 1) return response({ partial: true, feedbacks: [
+        ...Array.from({ length: firstCount }, (_, index) => feedback(index + 1)).reverse(),
+        feedback(1, '重复结果不能覆盖'), { studentId: 'unknown', name: '合成学生14', feedback: '未知身份不能混入' }
+      ] })
+      return response({ feedbacks: [
+        ...payload.students.map((student) => feedback(Number(student.id.slice(1)))).reverse(),
+        feedback(1, '补试不能覆盖已完成')
+      ] })
+    }
+    await h.context.generateFeedback()
+    assert.equal(h.state.feedbacks.length, firstCount)
+    await h.context.retryIncompleteFeedbacks()
+    assert.deepEqual(requests[1].students.map((student) => student.id), Array.from({ length: 6 }, (_, index) => `s${firstCount + index + 1}`))
+    assert.equal(h.state.feedbacks.length, count)
+    assert.equal(new Set(h.state.feedbacks.map((item) => item.studentId)).size, count)
+    assert.equal(h.state.feedbacks[0].feedback, '真实生成结果1')
+    assert.equal(h.state.pendingTeachingApplication.feedbacks.length, count)
+    assert.equal(h.state.partialGeneration, null)
+  })
+}
+
+for (const operation of ['saveClass', 'saveOneProfile', 'deleteClassById', 'deleteOneProfileById']) {
+  test(`${operation} invalidates pending generation and retry/teaching snapshots`, async () => {
+    const h = harness()
+    const classInfo = { id: 'class-1', name: '合成班', grade: '高一', materialMode: 'lesson', students: h.payload.students }
+    const profile = { id: 'one-1', name: '合成学生', grade: '高一' }
+    h.state.classes = [classInfo]
+    h.state.selectedClassId = h.state.editingClassId = classInfo.id
+    h.state.oneProfiles = [profile]
+    h.state.selectedOneProfileId = h.state.editingOneProfileId = profile.id
+    h.state.feedbacks = [feedback(1)]
+    h.state.lastGeneratedPayload = h.payload
+    h.state.activeGeneration = { requestedPayload: h.payload }
+    h.state.partialGeneration = { payload: h.payload, failedStudents: [{ studentId: 's2' }] }
+    h.state.pendingTeachingApplication = { payload: h.payload }
+    for (const name of ['classNameInput', 'gradeSelect', 'studentListInput', 'templateInput', 'classMaterialModeSelect', 'saveClassBtn', 'oneProfileNameInput', 'oneProfileGradeSelect', 'onePersonalityInput', 'oneHabitInput', 'oneProfileTemplateInput']) h.els[name] = { value: '' }
+    h.els.classNameInput.value = classInfo.name
+    h.els.studentListInput.value = '合成学生1\n合成学生2\n合成学生3'
+    h.els.classMaterialModeSelect.value = 'lesson'
+    h.els.oneProfileNameInput.value = profile.name
+    h.context.window.confirm = () => true
+    for (const name of ['persistClasses', 'persistOneProfiles', 'render', 'fillClassForm', 'fillOneProfileForm']) h.context[name] = () => {}
+    h.context.saveFeedbackDataToServer = async () => true
+    await h.context[operation](operation === 'deleteClassById' ? classInfo.id : profile.id)
+    assert.equal(h.state.activeGeneration, null)
+    assert.equal(h.state.lastGeneratedPayload, null)
+    assert.equal(h.state.partialGeneration, null)
+    assert.equal(h.state.pendingTeachingApplication, null)
+    assert.equal(h.state.feedbacks.length, 0)
+  })
+}
+
+test('changing the selected uploaded chapter prevents retrying the previous material snapshot', async () => {
+  const h = harness()
+  h.context.requestFeedbackGeneration = async () => response(partial())
+  await h.context.generateFeedback()
+  h.state.pdfSelection.items = [{ fileKey: 'synthetic', isPdf: true, lectures: [{ startPage: 85, endPage: 102, title: '第04讲' }], pageCount: 120 }]
+  h.context.renderPdfPageSelection = () => {}
+  h.context.handleCoursewareSelectionChange({ target: { value: '0', dataset: { coursewareLecture: 'synthetic' }, matches: (selector) => selector === '[data-courseware-lecture]' } })
+  h.context.requestFeedbackGeneration = () => assert.fail('previous courseware snapshot is obsolete')
+  await h.context.retryIncompleteFeedbacks()
+  assert.equal(h.state.partialGeneration, null)
+  assert.equal(h.state.feedbacks.length, 0)
+  assert.equal(h.state.pdfSelection.items[0].selectedPages[0], 85)
+})
+
+test('a usage-storage warning preserves complete feedback and export/teaching availability without offering an AI retry', async () => {
+  const h = harness()
+  h.context.requestFeedbackGeneration = async () => response({ feedbacks: [feedback(1), feedback(2), feedback(3)], warning: '反馈已完成，但用量记录暂未同步到存储；请先保存反馈，无需重新生成。' })
+  await h.context.generateFeedback()
+  assert.equal(h.state.feedbacks.length, 3)
+  assert.equal(h.state.partialGeneration, null)
+  assert.equal(h.els.copyAllBtn.disabled, false)
+  assert.equal(h.state.pendingTeachingApplication.feedbacks.length, 3)
+  assert.equal(h.els.generationStatus.dataset.state, 'success')
+  assert.match(h.els.generationStatus.textContent, /反馈已全部生成.*用量记录暂未同步.*无需重新生成/)
+})

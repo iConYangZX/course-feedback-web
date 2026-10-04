@@ -144,8 +144,9 @@ test('the real feedback route preserves six successes, charges no partial attemp
   const cachedLegacyForm = new FormData()
   cachedLegacyForm.append('payload', JSON.stringify({
     generationRequestId: 'synthetic-full-class', students: roster,
-    feedbackScope: 'individual', lessonTitle: '分数的意义', courseNote: '旧页面缓存兼容检查'
+    mode: 'class', feedbackScope: 'individual', lessonTitle: '分数的意义', courseNote: '一份合成测试课件', template: ''
   }))
+  cachedLegacyForm.append('courseware', new Blob(['分数表示整体的一部分，请保留该知识点。'], { type: 'text/plain' }), 'synthetic-courseware.txt')
   const cachedLegacyResponse = await globalThis.fetch(`${baseUrl}/api/generate-feedback`, {
     method: 'POST', body: cachedLegacyForm,
     headers: { 'user-agent': 'feedback-route-integration-test' }, signal: AbortSignal.timeout(10000)

@@ -189,3 +189,20 @@ test('progress from a discarded context cannot repopulate another class', () => 
   assert.equal(h.state.feedbacks.length, 0)
   h.context.setGenerating(false)
 })
+
+test('a discarded course or account context cannot resend its old payload during automatic reconnect', async () => {
+  const h = harness()
+  let calls = 0
+  h.context.fetch = async () => { calls += 1; throw new TypeError('Failed to fetch') }
+  const pending = h.context.generateFeedback()
+  await flush()
+  assert.equal(h.timeouts.size, 1)
+  h.context.handleClassLectureChange()
+  h.reconnect()
+  await pending
+  assert.equal(calls, 1)
+  assert.equal(h.state.activeGeneration, null)
+  assert.equal(h.state.feedbacks.length, 0)
+  assert.equal(h.state.generating, false)
+  assert.equal(h.intervals.size, 0)
+})

@@ -59,6 +59,23 @@ test('long text and Unicode are split without truncation or duplicated image req
   assert.ok(chunks.every((chunk) => !/[\uD800-\uDBFF]$/.test(chunk.extractedText)))
 })
 
+test('text chunks advertise only the physical pages they actually contain, including a continued page', () => {
+  const page = (number) => `第${number}页：${'甲'.repeat(95)}`
+  const text = [85, 86, 87].map(page).join('')
+  assert.equal(page(85).length, 100)
+  const chunks = buildCoursewareSummaryChunks({ name: '所选章节.pdf', extractedText: text }, { maxTextChars: 150 })
+  assert.deepEqual(chunks.map((chunk) => chunk.pageNumbers), [[85, 86], [86, 87]])
+  assert.equal(chunks.map((chunk) => chunk.extractedText).join(''), text)
+})
+
+test('text-only continuations do not inherit unrelated pages from an earlier image group', () => {
+  const text = `第85页：${'甲'.repeat(195)}第86页：${'乙'.repeat(95)}`
+  const chunks = buildCoursewareSummaryChunks({ name: '两页课件.pdf', extractedText: text, visionImages: [image(85), image(86)] }, { maxTextChars: 100 })
+  assert.deepEqual(chunks.map((chunk) => chunk.pageNumbers), [[85, 86], [85], [86]])
+  assert.deepEqual(chunks.map((chunk) => chunk.visionImages.length), [2, 0, 0])
+  assert.equal(chunks.map((chunk) => chunk.extractedText).join(''), text)
+})
+
 test('unmapped text and preamble remain covered while image chunks keep their matched text', () => {
   const text = '讲义前言。第 1 页：甲。第 2 页：乙。第 20 页：附录。'
   const chunks = buildCoursewareSummaryChunks({ name: '讲义.pdf', extractedText: text, visionImages: [image(1), image(2)] })

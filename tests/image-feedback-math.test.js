@@ -176,3 +176,126 @@ test('MathJax startup errors remain explicit and stop image capture', async () =
   await rejected
   assert.equal(h.captured.length, 0)
 })
+
+test('unchanged progress preserves already typeset image nodes during copy and export', async () => {
+  const h = harness(), report = sheet('完整反馈无需公式')
+  let writes = 0
+  h.els.imageReportPreview = { get innerHTML() { return '' }, set innerHTML(value) { writes += 1 }, querySelectorAll: () => [report] }
+  h.els.imageReportPanel = { classList: { toggle() {} } }
+  h.els.feedbackFormatSelect = { value: 'image' }
+  const state = vm.runInContext('state', h.context)
+  state.mode = 'class'
+  state.feedbacks = [{ studentId: 's1', name: '合成学生', feedback: '完整真实反馈' }]
+  state.lastGeneratedPayload = { mode: 'class', feedbackScope: 'individual', lessonDate: '2026-10-04', students: [{ id: 's1', name: '合成学生' }] }
+  h.context.renderImageReport()
+  await h.context.prepareImageReportMath(report)
+  h.context.renderImageReport()
+  h.context.renderImageReport()
+  assert.equal(writes, 1)
+  state.feedbacks[0].feedback = '这次确实更换了内容'
+  h.context.renderImageReport()
+  assert.equal(writes, 2)
+})
+
+test('a single broken image does not stop batch export of the other completed students', async () => {
+  const h = harness()
+  const reports = [sheet('学生甲'), sheet('学生乙'), sheet('学生丙')]
+  reports.forEach((node, index) => { node.dataset.reportName = ['甲', '乙', '丙'][index] })
+  h.document.querySelectorAll = () => reports
+  h.els.downloadImageReportBtn = { disabled: false }
+  h.window.html2canvas = async (node) => {
+    if (node === reports[1]) throw new Error('图片转换失败')
+    return { toBlob: (callback) => callback({ type: 'image/png' }) }
+  }
+  await h.context.downloadImageReport()
+  assert.deepEqual(h.downloads.map((item) => item.name), ['甲课程反馈报告.png', '丙课程反馈报告.png'])
+  assert.match(h.notices[0], /已导出 2 \/ 3 张.*乙（图片转换失败）/)
+  assert.equal(h.els.downloadImageReportBtn.disabled, false)
+})
+
+test('switching reports during rasterization prevents a stale PNG from being delivered', async () => {
+  const h = harness(), report = sheet('旧学生的反馈'), raster = deferred()
+  h.window.html2canvas = () => raster.promise
+  const pending = h.context.renderImageReportBlob(report)
+  await flush()
+  report.isConnected = false
+  raster.resolve({ toBlob: (callback) => callback({ type: 'image/png' }) })
+  await assert.rejects(pending, /报告内容已更新/)
+})
+
+test('new progress batches insert and reorder cards without detaching the previously completed student being exported', async () => {
+  const h = harness(), fonts = deferred()
+  const container = {
+    children: [],
+    insertBefore(card, reference) {
+      if (card.parent) card.parent.children.splice(card.parent.children.indexOf(card), 1)
+      const index = reference ? this.children.indexOf(reference) : this.children.length
+      this.children.splice(index, 0, card); card.parent = this
+    }
+  }
+  h.els.imageReportPreview = container
+  h.document.createElement = () => ({
+    content: {},
+    set innerHTML(markup) {
+      const card = { dataset: {}, parent: null, label: { textContent: '' }, button: { dataset: {}, disabled: false },
+        remove() { if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null },
+        querySelector(selector) {
+          if (selector === '.image-report-preview-title span') return this.label
+          if (selector === '[data-report-index]') return this.button
+          return this.sheet
+        } }
+      card.sheet = { textContent: markup, dataset: { reportName: markup }, querySelector: () => null, get isConnected() { return Boolean(card.parent) } }
+      this.content.firstElementChild = card
+    }
+  })
+  const report = (id) => ({ key: `student:${id}`, source: `本次真实反馈${id}`, markup: `本次真实反馈${id}` })
+  h.context.reconcileImageReportCards(container, [report(2), report(5)], '')
+  const originalCard = container.children[0]
+  const originalSheet = originalCard.sheet
+  originalCard.button.disabled = true
+  h.document.fonts.ready = fonts.promise
+  const exportPending = h.context.renderImageReportBlob(originalSheet)
+  await flush()
+  h.context.reconcileImageReportCards(container, [report(1), report(2), report(5), report(9)], '')
+  assert.equal(container.children[1], originalCard)
+  assert.equal(container.children[1].sheet, originalSheet)
+  assert.equal(originalSheet.isConnected, true)
+  assert.equal(originalCard.button.disabled, true)
+  assert.equal(originalCard.label.textContent, '第 2 张')
+  assert.equal(originalCard.button.dataset.reportIndex, '1')
+  assert.equal(originalSheet.id, 'imageReportSheet-1')
+  fonts.resolve()
+  await exportPending
+  assert.deepEqual(h.captured, [originalSheet])
+  h.context.reconcileImageReportCards(container, [report(1), { ...report(2), source: '真正修改的内容', markup: '真正修改的内容' }], '')
+  assert.notEqual(container.children[1], originalCard)
+  assert.equal(originalSheet.isConnected, false)
+})
+
+test('clipboard permission failure downloads the same valid PNG once and restores the copy button', async () => {
+  const h = harness(), report = sheet('真实已完成反馈')
+  const button = { disabled: false, textContent: '复制图片' }
+  let writes = 0
+  h.context.navigator = { clipboard: { async write() { writes += 1; throw new Error('clipboard denied') } } }
+  h.window.ClipboardItem = class { constructor(value) { this.value = value } }
+  await h.context.copyImageReport(report, button)
+  assert.equal(writes, 2)
+  assert.equal(h.captured.length, 1)
+  assert.equal(h.downloads.length, 1)
+  assert.equal(button.disabled, false)
+  assert.equal(button.textContent, '复制图片')
+  assert.match(h.notices[0], /已自动下载/)
+})
+
+test('copying a report with failed rendering shows the render error and never downloads a bad fallback', async () => {
+  const h = harness(), report = sheet('真实已完成反馈')
+  const button = { disabled: false, textContent: '复制图片' }
+  h.context.navigator = { clipboard: { async write() { throw new Error('clipboard denied') } } }
+  h.window.ClipboardItem = class { constructor(value) { this.value = value } }
+  h.window.html2canvas = async () => { throw new Error('图片转换失败，请重试') }
+  await h.context.copyImageReport(report, button)
+  assert.equal(h.downloads.length, 0)
+  assert.match(h.notices[0], /图片转换失败/)
+  assert.equal(button.disabled, false)
+  assert.equal(button.textContent, '复制图片')
+})
