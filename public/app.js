@@ -80,6 +80,7 @@ const state = {
   generating: false,
   lastGeneratedPayload: null,
   partialGeneration: null,
+  activeGeneration: null,
   debug: null,
   oneLesson: {
     performance: '表现良好',
@@ -409,6 +410,7 @@ function bindEvents() {
       state.feedbacks = []
       state.lastGeneratedPayload = null
       state.partialGeneration = null
+      state.activeGeneration = null
       state.debug = null
       state.pendingTeachingApplication = null
       clearGenerationInstruction()
@@ -462,6 +464,7 @@ function bindEvents() {
     state.feedbacks = []
     state.lastGeneratedPayload = null
     state.partialGeneration = null
+    state.activeGeneration = null
     state.debug = null
     state.pendingTeachingApplication = null
     renderStudentTable()
@@ -535,6 +538,7 @@ function bindEvents() {
     state.feedbacks = []
     state.lastGeneratedPayload = null
     state.partialGeneration = null
+    state.activeGeneration = null
     state.debug = null
     state.pendingTeachingApplication = null
     clearGenerationInstruction()
@@ -556,6 +560,7 @@ function bindEvents() {
     state.feedbacks = []
     state.lastGeneratedPayload = null
     state.partialGeneration = null
+    state.activeGeneration = null
     state.debug = null
     state.pendingTeachingApplication = null
     clearGenerationInstruction()
@@ -3798,6 +3803,7 @@ function resetAccountWorkspaceState() {
   state.feedbacks = []
   state.lastGeneratedPayload = null
   state.partialGeneration = null
+  state.activeGeneration = null
   state.debug = null
   state.adminUsers = []
   state.pendingTeachingApplication = null
@@ -4324,9 +4330,12 @@ function handleExitTestAction(event) {
 function renderResults() {
   renderPartialFeedbackState()
   const partial = getPartialGeneration()
+  const active = state.generating && state.activeGeneration
   const imageMode = isImageFeedbackMode()
   els.copyAllBtn.disabled = !state.feedbacks.length
-  els.resultNote.textContent = partial
+  els.resultNote.textContent = active
+    ? `已完成 ${state.feedbacks.length} / ${active.fullPayload.students.length} · 正在生成`
+    : partial
     ? `已完成 ${state.feedbacks.length} / ${partial.payload.students.length} · 未完成 ${partial.failedStudents.length} 人`
     : state.feedbacks.length
     ? (imageMode ? `${state.feedbacks.length} 张图片反馈报告已生成 · 下方可逐张查看和导出` : `${state.feedbacks.length} 条反馈 · 全部已展开`)
@@ -4339,7 +4348,9 @@ function renderResults() {
 
   if (!state.feedbacks.length) {
     els.resultList.classList.remove('hidden')
-    els.resultList.innerHTML = '<div class="result-empty">完成录入后点击“AI 生成反馈”。</div>'
+    els.resultList.innerHTML = active
+      ? '<div class="result-empty">正在处理课件，已完成的学生反馈会逐条显示。</div>'
+      : '<div class="result-empty">完成录入后点击“AI 生成反馈”。</div>'
     if (els.imageReportPanel) els.imageReportPanel.classList.add('hidden')
     return
   }
@@ -4398,14 +4409,15 @@ function getPartialGeneration() {
 function renderPartialFeedbackState() {
   const partial = getPartialGeneration()
   if (!partial) state.partialGeneration = null
+  const shouldShow = partial && !state.generating
   if (els.partialFeedbackNotice) {
-    els.partialFeedbackNotice.classList.toggle('hidden', !partial)
+    els.partialFeedbackNotice.classList.toggle('hidden', !shouldShow)
     els.partialFeedbackNotice.textContent = partial
       ? `已完成 ${state.feedbacks.length} / ${partial.payload.students.length}。未完成：${partial.failedStudents.map((student) => `${student.name}${student.error ? `（${student.error}）` : ''}`).join('；')}。已完成的反馈可复制或导出；原课件和录入已保留。`
       : ''
   }
   if (els.retryIncompleteBtn) {
-    els.retryIncompleteBtn.classList.toggle('hidden', !partial)
+    els.retryIncompleteBtn.classList.toggle('hidden', !shouldShow)
     els.retryIncompleteBtn.disabled = state.generating || !partial
     els.retryIncompleteBtn.textContent = state.generating
       ? '正在补试未完成学生...'
@@ -4417,7 +4429,7 @@ function renderTeachingApplyBar() {
   if (!els.teachingApplyBar || !els.applyTeachingDataBtn) return
 
   const pending = state.pendingTeachingApplication
-  const shouldShow = Boolean(pending && state.feedbacks.length)
+  const shouldShow = Boolean(pending && state.feedbacks.length && !state.generating)
   els.teachingApplyBar.classList.toggle('hidden', !shouldShow)
   els.applyTeachingDataBtn.disabled = !shouldShow || pending.applying || pending.applied
   els.applyTeachingDataBtn.textContent = pending && pending.applied
@@ -5957,6 +5969,7 @@ function deleteOneProfileById(profileId) {
 
 async function generateFeedback() {
   if (state.generating) return
+  let progressContext = null
   const payload = buildGeneratePayload()
 
   if (!payload) return
@@ -6006,15 +6019,19 @@ async function generateFeedback() {
 
     payload.generationRequestId = createGenerationRequestId()
     payload.supportsPartialFeedback = true
+    payload.supportsGenerationProgress = true
     formData.append('payload', JSON.stringify(payload))
     if (exitTestFile && payload.exitTest) formData.append('exitTest', exitTestFile)
 
-    const { response, data } = await requestFeedbackGeneration(formData)
-
+    progressContext = beginGenerationProgress(payload, payload, formData)
+    const { response, data } = await requestFeedbackGeneration(formData, (progress) => applyGenerationProgress(progress, progressContext))
+    if (state.activeGeneration !== progressContext) return
     validateGenerationResponse(response, data)
-    applyGenerationResult(data, payload, payload, formData)
+    applyGenerationResult(data, payload, payload, formData, progressContext.feedbacks)
+    state.activeGeneration = null
     document.querySelector('#resultsPanel').scrollIntoView({ behavior: 'smooth', block: 'start' })
   } catch (error) {
+    preserveGenerationProgress(progressContext, error)
     const message = getGenerationErrorMessage(error)
     setGenerationStatus(message, 'error')
     showToast(message)
@@ -6083,7 +6100,8 @@ async function retryIncompleteFeedbacks() {
   const payload = {
     ...partial.payload,
     students: partial.payload.students.filter((student) => missingIds.has(student.id)),
-    generationRequestId: createGenerationRequestId()
+    generationRequestId: createGenerationRequestId(),
+    supportsGenerationProgress: true
   }
   const formData = new FormData()
   for (const [name, value] of partial.formData.entries()) {
@@ -6091,15 +6109,18 @@ async function retryIncompleteFeedbacks() {
   }
   formData.append('payload', JSON.stringify(payload))
   const previousFeedbacks = state.feedbacks.slice()
+  const progressContext = beginGenerationProgress(payload, partial.payload, partial.formData, previousFeedbacks)
   setGenerating(true)
   setGenerationStatus(`正在补试 ${payload.students.length} 名未完成学生，已完成反馈保持不变。`, 'busy')
   try {
-    const { response, data } = await requestFeedbackGeneration(formData)
+    const { response, data } = await requestFeedbackGeneration(formData, (progress) => applyGenerationProgress(progress, progressContext))
+    if (state.activeGeneration !== progressContext) return
     validateGenerationResponse(response, data)
-    if (state.partialGeneration !== partial) return
-    applyGenerationResult(data, payload, partial.payload, partial.formData, previousFeedbacks)
+    applyGenerationResult(data, payload, partial.payload, partial.formData, progressContext.feedbacks)
+    state.activeGeneration = null
   } catch (error) {
-    const message = `${getGenerationErrorMessage(error)} 已完成的 ${previousFeedbacks.length} 条反馈仍保留，可再次补试。`
+    preserveGenerationProgress(progressContext, error)
+    const message = `${getGenerationErrorMessage(error)} 已完成的 ${progressContext.feedbacks.length} 条反馈仍保留，可再次补试。`
     setGenerationStatus(message, 'error')
     showToast(message)
   } finally {
@@ -6107,7 +6128,7 @@ async function retryIncompleteFeedbacks() {
   }
 }
 
-async function requestFeedbackGeneration(formData) {
+async function requestFeedbackGeneration(formData, onProgress) {
   let lastError = null
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -6115,7 +6136,7 @@ async function requestFeedbackGeneration(formData) {
       const { response, data } = await requestAiJson('/api/generate-feedback', {
         method: 'POST',
         body: formData
-      }, '反馈生成失败', readGenerateResponse)
+      }, '反馈生成失败', (response) => readGenerateResponse(response, onProgress))
       return { response, data }
     } catch (error) {
       lastError = error
@@ -6145,8 +6166,106 @@ function isGenerationConnectionError(error) {
     || message.includes('network connection was lost')
 }
 
-async function readGenerateResponse(response) {
-  return readJsonResponse(response, '反馈生成失败')
+async function readGenerateResponse(response, onProgress) {
+  const streamMode = response.headers && response.headers.get('X-Feedback-Stream')
+  if (!response.ok || streamMode !== 'events' || !response.body || typeof response.body.getReader !== 'function') {
+    return readJsonResponse(response, '反馈生成失败')
+  }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let pending = ''
+  let terminal = false
+  let result = null
+  const consumeFrame = (frame) => {
+    let event = 'message'
+    const lines = []
+    for (const line of frame.split(/\r\n|\n|\r/)) {
+      if (line.startsWith('event:')) event = line.slice(6).trim()
+      if (line.startsWith('data:')) lines.push(line.slice(5).trimStart())
+    }
+    if (!lines.length || !['progress', 'result', 'error'].includes(event)) return
+    let data
+    try { data = JSON.parse(lines.join('\n')) } catch {
+      throw new TypeError('生成进度连接中断，返回的数据不完整')
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('服务器返回的生成进度格式异常')
+    if (event === 'progress') {
+      if (onProgress) onProgress(data)
+      return
+    }
+    terminal = true
+    result = event === 'error' ? { error: String(data.error || '生成失败，请稍后重试') } : data
+  }
+  try {
+    while (!terminal) {
+      const chunk = await reader.read()
+      if (chunk.done) {
+        pending += decoder.decode()
+        if (pending.trim()) consumeFrame(pending)
+        break
+      }
+      pending += decoder.decode(chunk.value, { stream: true })
+      let boundary
+      while ((boundary = /\r\n\r\n|\n\n|\r\r/.exec(pending))) {
+        const frame = pending.slice(0, boundary.index)
+        pending = pending.slice(boundary.index + boundary[0].length)
+        consumeFrame(frame)
+        if (terminal) break
+      }
+    }
+    if (!terminal) throw new TypeError('生成连接中断，尚未收到最终结果')
+    return result
+  } finally {
+    try { Promise.resolve(reader.cancel()).catch(() => {}) } catch {}
+    reader.releaseLock()
+  }
+}
+
+function beginGenerationProgress(requestedPayload, fullPayload, originalFormData, existingFeedbacks = []) {
+  const context = {
+    requestedPayload, fullPayload, formData: originalFormData,
+    feedbacks: normalizeGeneratedFeedbacksForPayload(existingFeedbacks, fullPayload)
+  }
+  state.activeGeneration = context
+  state.lastGeneratedPayload = fullPayload
+  state.feedbacks = context.feedbacks
+  state.partialGeneration = null
+  state.pendingTeachingApplication = null
+  return context
+}
+
+function applyGenerationProgress(progress, context) {
+  if (!state.generating || state.activeGeneration !== context) return
+  const byId = new Map(context.feedbacks.map((item) => [item.studentId, item]))
+  normalizeGeneratedFeedbacksForPayload(progress.feedbacks, context.requestedPayload).forEach((item) => {
+    if (!byId.has(item.studentId)) byId.set(item.studentId, item)
+  })
+  context.feedbacks = normalizeGeneratedFeedbacksForPayload([...byId.values()], context.fullPayload)
+  state.feedbacks = context.feedbacks
+  state.pendingTeachingApplication = null
+  const phaseLabels = { courseware: '正在分析课件', feedback: '正在生成学生反馈', retry: '正在重新连接或补试' }
+  const summaryTotal = Math.max(0, Number(progress.summaryTotal) || 0)
+  const summaryCompleted = Math.max(0, Math.min(summaryTotal, Number(progress.summaryCompleted) || 0))
+  const details = [String(progress.message || phaseLabels[progress.phase] || 'AI 正在处理')]
+  if (progress.phase === 'courseware' && summaryTotal) details.push(`课件已完成 ${summaryCompleted} / ${summaryTotal} 段`)
+  details.push(`反馈已完成 ${context.feedbacks.length} / ${context.fullPayload.students.length}`)
+  setGenerationStatus(details.join('；') + '。已完成的反馈可先复制。', 'busy')
+  renderResults()
+}
+
+function preserveGenerationProgress(context, error) {
+  if (!context || state.activeGeneration !== context) return
+  state.activeGeneration = null
+  if (!context.feedbacks.length) return
+  state.feedbacks = context.feedbacks
+  state.lastGeneratedPayload = context.fullPayload
+  const completedIds = new Set(context.feedbacks.map((item) => item.studentId))
+  const failedStudents = context.fullPayload.students.filter((student) => !completedIds.has(student.id))
+    .map((student) => ({ studentId: student.id, name: student.name, error: getGenerationErrorMessage(error) }))
+  state.partialGeneration = failedStudents.length
+    ? { payload: context.fullPayload, formData: context.formData, failedStudents }
+    : null
+  state.pendingTeachingApplication = null
 }
 
 function getGenerationErrorMessage(error) {
@@ -6348,6 +6467,8 @@ function setGenerating(isGenerating) {
   els.generateBtn.disabled = isGenerating
   els.generateBtn.textContent = isGenerating ? 'AI 生成中...' : 'AI 生成反馈'
   renderPartialFeedbackState()
+  renderTeachingApplyBar()
+  if (!isGenerating && els.resultList && els.resultNote && els.copyAllBtn) renderResults()
 }
 
 function clearGenerationInstruction() {

@@ -20,7 +20,7 @@ async function freePort() {
   return port
 }
 
-test('the real feedback route preserves six successes, charges no partial attempt, and charges once for the three recovered students', { timeout: 30000 }, async (t) => {
+test('the real feedback route preserves six successes, charges no partial attempt, and charges once for the three recovered students', { timeout: 180000 }, async (t) => {
   const projectDir = path.join(__dirname, '..')
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'feedback-route-partial-'))
   let child
@@ -93,7 +93,8 @@ test('the real feedback route preserves six successes, charges no partial attemp
   child.stderr.on('data', (chunk) => { childOutput = (childOutput + chunk).slice(-8000) })
   const baseUrl = `http://127.0.0.1:${appPort}`
   let ready = false
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+  // Allow cold local dependency hydration without imposing an AI deadline.
+  for (let attempt = 0; attempt < 3000; attempt += 1) {
     if (child.exitCode !== null) throw new Error(`Test app exited: ${childOutput}`)
     try {
       const response = await globalThis.fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(500) })
@@ -138,6 +139,21 @@ test('the real feedback route preserves six successes, charges no partial attemp
   assert.ok(initial.feedbacks.every((item) => item.feedback.includes(`PROVIDER_VALID_${item.studentId}`)))
   assert.equal(requests.filter((request) => request.ids.includes('s1')).length, 1)
   assert.equal(requests.filter((request) => request.ids.includes('s7')).length, 1)
+
+  // The compatibility guard must also protect a cache hit from an older page.
+  const cachedLegacyForm = new FormData()
+  cachedLegacyForm.append('payload', JSON.stringify({
+    generationRequestId: 'synthetic-full-class', students: roster,
+    feedbackScope: 'individual', lessonTitle: '分数的意义', courseNote: '旧页面缓存兼容检查'
+  }))
+  const cachedLegacyResponse = await globalThis.fetch(`${baseUrl}/api/generate-feedback`, {
+    method: 'POST', body: cachedLegacyForm,
+    headers: { 'user-agent': 'feedback-route-integration-test' }, signal: AbortSignal.timeout(10000)
+  })
+  const cachedLegacyResult = JSON.parse(await cachedLegacyResponse.text())
+  assert.match(cachedLegacyResult.error, /页面版本过旧/)
+  assert.equal(cachedLegacyResult.feedbacks, undefined)
+  assert.equal(requests.filter((request) => request.ids.includes('s1')).length, 1)
 
   // An already-open old page must never receive a partial-success array that
   // its legacy renderer would fill with invented rows.

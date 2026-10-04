@@ -5,11 +5,12 @@ const path = require('node:path')
 const { createCoursewareSummary } = require('../lib/courseware-summary')
 const { readAIResponseText } = require('../lib/ai-response-stream')
 const { normalizeAIProviderError } = require('../lib/ai-provider-error')
+const compactFeedback = require('../lib/compact-feedback')
 
 // Exercise the production orchestration without starting the app or loading credentials.
 const source = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8')
 function load(names, dependencies = {}) {
-  dependencies = { normalizeAIProviderError, ...dependencies }
+  dependencies = { normalizeAIProviderError, ...compactFeedback, ...dependencies }
   const declarations = names.map((name) => {
     const match = source.match(new RegExp(`^(?:async )?function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?^\\}`, 'm'))
     assert.ok(match, `production function ${name} exists`)

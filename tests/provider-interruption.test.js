@@ -6,6 +6,7 @@ const http = require('node:http')
 const { fetch, Agent } = require('undici')
 const { readAIResponseText } = require('../lib/ai-response-stream')
 const { normalizeAIProviderError } = require('../lib/ai-provider-error')
+const compactFeedback = require('../lib/compact-feedback')
 
 // These tests send real HTTP JSON/SSE responses through the production request,
 // stream reader, provider parser and feedback recovery code. No error.code is
@@ -21,6 +22,7 @@ function productionFunctions(dispatcher) {
     aiDispatcher: dispatcher,
     readAIResponseText,
     normalizeAIProviderError,
+    ...compactFeedback,
     console: { error() {}, warn() {}, log() {} },
     // Only the production retry delay is accelerated. HTTP body reading and
     // recovery decisions still execute as production code.

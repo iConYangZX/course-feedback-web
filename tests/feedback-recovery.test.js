@@ -3,6 +3,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const { normalizeAIProviderError } = require('../lib/ai-provider-error')
+const { expandCompactFeedbackResponse } = require('../lib/compact-feedback')
 
 // Load real orchestration/parser functions while replacing the provider boundary.
 // No server startup, credentials, network, or invented fallback feedback is used.
@@ -26,7 +27,7 @@ function load(requestAI) {
   }
   requested.forEach(include)
   const code = `${constantDeclarations.join('\n')}\n${[...included].map((name) => declarations.get(name)).join('\n')}`
-  return new Function('requestAI', 'console', 'normalizeAIProviderError', 'setTimeout', `${code}; return { ${requested.join(',')} }`)(requestAI, { error() {} }, normalizeAIProviderError, (callback) => setImmediate(callback))
+  return new Function('requestAI', 'console', 'normalizeAIProviderError', 'setTimeout', 'expandCompactFeedbackResponse', `${code}; return { ${requested.join(',')} }`)(requestAI, { error() {} }, normalizeAIProviderError, (callback) => setImmediate(callback), expandCompactFeedbackResponse)
 }
 
 const config = { provider: 'custom', model: 'gpt-5.6-sol' }

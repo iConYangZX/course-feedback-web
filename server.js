@@ -12,7 +12,12 @@ const { fetch, Agent, ProxyAgent } = require('undici')
 const { readAIResponseText } = require('./lib/ai-response-stream')
 const { createCoursewareSummary } = require('./lib/courseware-summary')
 const { AIResultCache } = require('./lib/ai-result-cache')
+const { GenerationProgress } = require('./lib/generation-progress')
 const { normalizeAIProviderError } = require('./lib/ai-provider-error')
+const {
+  isCompactFeedbackEligible, buildCompactFeedbackInstructions,
+  getCompactFeedbackSchema, expandCompactFeedbackResponse
+} = require('./lib/compact-feedback')
 const coursewareSummaryCache = new AIResultCache()
 require('dotenv').config()
 
@@ -590,6 +595,7 @@ app.post('/api/generate-feedback', requireAccessMiddleware, upload.fields([
   { name: 'pdfPageImage', maxCount: 1000 }
 ]), async (req, res) => {
   let responseHeartbeat = null
+  let unsubscribeProgress = null
 
   try {
     const session = req.accessSession
@@ -603,8 +609,15 @@ app.post('/api/generate-feedback', requireAccessMiddleware, upload.fields([
     cleanupGenerationRequestCache()
     const cachedRequest = requestCacheKey ? generationRequestCache.get(requestCacheKey) : null
     if (cachedRequest) {
-      if (aiConfig.apiKey) responseHeartbeat = startJsonHeartbeat(res)
+      if (aiConfig.apiKey) responseHeartbeat = startJsonHeartbeat(res, { events: payload.supportsGenerationProgress === true })
+      if (responseHeartbeat?.events && cachedRequest.progress) {
+        unsubscribeProgress = cachedRequest.progress.subscribe((snapshot) => writeGenerationProgress(res, snapshot))
+        res.once('close', unsubscribeProgress)
+      }
       const cachedResult = await cachedRequest.promise
+      if (cachedResult.partial && payload.supportsPartialFeedback !== true) {
+        throw new Error('当前页面版本过旧，无法显示部分完成结果。请先保存录入，再刷新页面后重新生成')
+      }
       sendJsonResult(res, cachedResult, responseHeartbeat)
       return
     }
@@ -624,7 +637,12 @@ app.post('/api/generate-feedback', requireAccessMiddleware, upload.fields([
       : null
     validatePayload(payload, Boolean(coursewareFiles.length || storedMaterialFile))
 
-    if (aiConfig.apiKey) responseHeartbeat = startJsonHeartbeat(res)
+    const progress = new GenerationProgress()
+    if (aiConfig.apiKey) responseHeartbeat = startJsonHeartbeat(res, { events: payload.supportsGenerationProgress === true })
+    if (responseHeartbeat?.events) {
+      unsubscribeProgress = progress.subscribe((snapshot) => writeGenerationProgress(res, snapshot))
+      res.once('close', unsubscribeProgress)
+    }
 
     const generationPromise = generateFeedbackResult({
       payload,
@@ -634,11 +652,13 @@ app.post('/api/generate-feedback', requireAccessMiddleware, upload.fields([
       pdfPageImages,
       aiConfig,
       usageClientId,
-      usageInfo
+      usageInfo,
+      onProgress: (snapshot) => progress.publish(snapshot)
     })
     if (requestCacheKey) {
       generationRequestCache.set(requestCacheKey, {
         promise: generationPromise,
+        progress,
         createdAt: Date.now(),
         settledAt: null
       })
@@ -647,6 +667,7 @@ app.post('/api/generate-feedback', requireAccessMiddleware, upload.fields([
         () => generationRequestCache.delete(requestCacheKey)
       )
     }
+    generationPromise.then(() => progress.close(), () => progress.close())
 
     const result = await generationPromise
     sendJsonResult(res, result, responseHeartbeat)
@@ -656,6 +677,10 @@ app.post('/api/generate-feedback', requireAccessMiddleware, upload.fields([
       error: getUserFacingError(error)
     }, responseHeartbeat, 400)
   } finally {
+    if (unsubscribeProgress) {
+      unsubscribeProgress()
+      res.removeListener('close', unsubscribeProgress)
+    }
     stopJsonHeartbeat(responseHeartbeat)
   }
 })
@@ -669,8 +694,10 @@ async function generateFeedbackResult(input) {
     pdfPageImages,
     aiConfig,
     usageClientId,
-    usageInfo
+    usageInfo,
+    onProgress = () => {}
   } = input
+  onProgress({ phase: 'courseware', message: '正在读取课件', completedStudents: 0, totalStudents: payload.students.length, feedbacks: [] })
   const courseware = await normalizeCoursewareUploads(
     coursewareFiles,
     storedMaterialFile,
@@ -692,8 +719,10 @@ async function generateFeedbackResult(input) {
     }
   }
 
-  const preparedCourseware = await prepareFeedbackCourseware(courseware, aiConfig, payload, usageClientId)
-  const generation = await requestFeedbacks(payload, preparedCourseware, aiConfig)
+  const preparedCourseware = await prepareFeedbackCourseware(courseware, aiConfig, payload, usageClientId, (snapshot) => onProgress({
+    ...snapshot, completedStudents: 0, totalStudents: payload.students.length, feedbacks: []
+  }))
+  const generation = await requestFeedbacks(payload, preparedCourseware, aiConfig, onProgress)
   if (generation.partial && payload.supportsPartialFeedback !== true) {
     // Older open tabs fabricate missing rows from partial arrays. Require the
     // new client contract before returning a partial success to the browser.
@@ -3257,7 +3286,7 @@ async function requestAI(payload, courseware, aiConfig, options = {}) {
   return requestDeepSeek(payload, courseware, aiConfig, options)
 }
 
-async function prepareFeedbackCourseware(courseware, aiConfig, payload = {}, cacheScope = '') {
+async function prepareFeedbackCourseware(courseware, aiConfig, payload = {}, cacheScope = '', onProgress) {
   if (!courseware) return null
   const images = getCoursewareVisionImages(courseware)
   if (images.length <= 6 && String(courseware.extractedText || '').length <= 12000) return courseware
@@ -3293,11 +3322,23 @@ async function prepareFeedbackCourseware(courseware, aiConfig, payload = {}, cac
       prompt, chunk.maxOutputTokens || 2400, chunk.visionImages.map((image) => image.dataUrl)
     ])).digest('hex')
     return coursewareSummaryCache.getOrCreate(key, generate)
-  })
+  }, { onProgress })
 }
 
-async function requestFeedbacks(payload, courseware, aiConfig) {
+async function requestFeedbacks(payload, courseware, aiConfig, onProgress) {
   const students = Array.isArray(payload.students) ? payload.students : []
+  const completedById = new Map()
+  const publish = (phase = 'feedback', message = '正在生成学生反馈') => {
+    if (typeof onProgress !== 'function') return
+    const completedStudents = students.filter((student) => completedById.has(student.id))
+    onProgress({ phase, message, completedStudents: completedStudents.length, totalStudents: students.length,
+      feedbacks: normalizeFeedbacks(completedStudents.map((student) => completedById.get(student.id)), completedStudents, payload) })
+  }
+  const onCompleted = (items) => {
+    for (const item of items) completedById.set(item.studentId, item)
+    publish()
+  }
+  publish()
   const batches = []
   const batchSize = payload.feedbackScope === 'class' ? Math.max(1, students.length) : FEEDBACK_BATCH_SIZE
   for (let index = 0; index < students.length; index += batchSize) batches.push(students.slice(index, index + batchSize))
@@ -3307,11 +3348,15 @@ async function requestFeedbacks(payload, courseware, aiConfig) {
     while (nextBatchIndex < batches.length) {
       const batchIndex = nextBatchIndex++
       try {
-        results[batchIndex] = { feedbacks: await requestFeedbackBatch(buildFeedbackBatchPayload(payload, batches[batchIndex]), courseware, aiConfig) }
+        results[batchIndex] = { feedbacks: await requestFeedbackBatch(buildFeedbackBatchPayload(payload, batches[batchIndex]), courseware, aiConfig, {
+          onCompleted,
+          onRetry: () => publish('retry', '部分反馈正在自动补试，已完成的可先复制')
+        }) }
       } catch (error) {
         console.error(`AI feedback batch ${batchIndex + 1}/${batches.length} failed`, error)
         results[batchIndex] = { feedbacks: error.completedFeedbacks || [], error }
       }
+      onCompleted(results[batchIndex].feedbacks)
     }
   }))
   const returned = results.flatMap((result) => result.feedbacks)
@@ -3358,7 +3403,7 @@ async function requestFeedbackBatch(payload, courseware, aiConfig, options = {})
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       const response = await requestAI(payload, courseware, aiConfig, { ...options, maxOutputTokens, stream })
-      const parsed = parseFeedbackResponse(response, aiConfig.provider)
+      const parsed = parseFeedbackResponse(response, aiConfig.provider, payload)
       const matches = matchFeedbacksByStudent(students, parsed.feedbacks)
       const complete = []
       const missing = []
@@ -3367,8 +3412,10 @@ async function requestFeedbackBatch(payload, courseware, aiConfig, options = {})
         if (item && trim(item.feedback)) complete.push({ ...item, studentId: student.id, name: student.name })
         else missing.push(student)
       }
+      if (complete.length && typeof options.onCompleted === 'function') options.onCompleted(complete)
       if (!missing.length) return complete
       if (complete.length && payload.feedbackScope !== 'class') {
+        if (typeof options.onRetry === 'function') options.onRetry()
         try {
           const recovered = await requestFeedbackBatch(buildFeedbackBatchPayload(payload, missing), courseware, aiConfig, options)
           const byId = new Map([...complete, ...recovered].map((item) => [item.studentId, item]))
@@ -3383,11 +3430,13 @@ async function requestFeedbackBatch(payload, courseware, aiConfig, options = {})
         // A transport interruption is retried with the same students and all
         // original material; it is not evidence that the batch is too large.
         if (attempt === 2) break
+        if (typeof options.onRetry === 'function') options.onRetry()
         if (attempt === 1 && error.streamFallbackRecommended) stream = false
         await waitForRetry(attempt)
         continue
       }
       if (!['AI_OUTPUT_TRUNCATED', 'AI_INVALID_OUTPUT', 'AI_FEEDBACK_INCOMPLETE'].includes(error.code)) throw error
+      if (typeof options.onRetry === 'function') options.onRetry()
       if (canSplit) break
       if (error.code === 'AI_OUTPUT_TRUNCATED') maxOutputTokens = 16000
     }
@@ -3408,6 +3457,7 @@ async function requestFeedbackBatch(payload, courseware, aiConfig, options = {})
 }
 
 function buildFeedbackBatchPayload(payload, students) {
+  if (payload.feedbackScope === 'class') return { ...payload, students }
   const studentIds = new Set(students.map((student) => trim(student && student.id)).filter(Boolean))
   const studentNames = new Set(students.map((student) => trim(student && student.name)).filter(Boolean))
   const exitTest = payload.exitTest && typeof payload.exitTest === 'object'
@@ -3450,7 +3500,7 @@ async function requestOpenAI(payload, courseware, aiConfig, options = {}) {
         type: 'json_schema',
         name: 'course_feedback_result',
         strict: true,
-        schema: {
+        schema: isCompactFeedbackEligible(payload) ? getCompactFeedbackSchema() : {
           type: 'object',
           additionalProperties: false,
           properties: {
@@ -3620,6 +3670,8 @@ function buildSystemPrompt() {
 }
 
 function buildUserContent(payload, courseware) {
+  const compact = isCompactFeedbackEligible(payload)
+  const performanceField = compact ? 'templateFields.performanceText' : 'feedback'
   const exitTestPromptText = formatExitTestSummary(payload)
   const content = [
     {
@@ -3652,19 +3704,21 @@ function buildUserContent(payload, courseware) {
         '学生表现数据 JSON：',
         JSON.stringify(payload.students, null, 2),
         '',
-        '请严格返回 JSON，字段为 feedbacks，每项包含 studentId、name、feedback、templateFields。',
+        compact ? buildCompactFeedbackInstructions()
+          : '请严格返回 JSON，字段为 feedbacks，每项包含 studentId、name、feedback、templateFields。',
         'studentId 必须原样使用学生表现数据 JSON 中对应学生的 id，name 必须原样使用对应学生的 name。',
         'templateFields 必须包含 courseContent、courseKnowledgePoint、performanceText、personalizedRemark、learningSuggestion、subject；subject 是根据课件判断的科目，无法判断时填空字符串。',
         payload.feedbackFormat === 'image'
           ? '图片报告文案必须包含从课件深度解析得到的【课程内容】和【学习重点】：【课程内容】用一句不带编号、不列点的完整句子总结本节课件；【学习重点】用 1、2、3 分行列出核心重点。不要用上课日期、时段、课后作业或“教材讲次”替代课程内容。'
           : '',
-        'feedback 必须先套用老师模板，再结合课程内容、课件和该学生表现补全。',
-        '生成每个学生 feedback 前先核对：正文里只能出现当前学生姓名，不能出现其他学生姓名。',
-        '每个 feedback 都必须明确体现对应学生的 performance；keywords 与 remark 非空时，必须把其核心信息改写成自然语句并融入【课堂表现】同一段，不能另起一行、单列关键词或重复。',
+        compact ? '' : 'feedback 必须先套用老师模板，再结合课程内容、课件和该学生表现补全。',
+        `生成每个学生 ${performanceField} 前先核对：正文里只能出现当前学生姓名，不能出现其他学生姓名。`,
+        `每个 ${performanceField} 都必须明确体现对应学生的 performance；keywords 与 remark 非空时，必须把其核心信息改写成自然语句并融入【课堂表现】同一段，不能另起一行、单列关键词或重复。`,
         '一对一学生数据里若 personality 或 habit 非空，必须结合这些长期档案信息给出更贴合该学生的表达和建议。',
-        '每个 feedback 至少写入 1 个本节课/课件中的具体知识点。',
+        `每个 ${performanceField} 至少写入 1 个本节课/课件中的具体知识点。`,
         '不同学生不要套用完全相同的句子。',
-        '返回 JSON 前逐条自检：每条 feedback 是否保留了模板结构和固定句；不符合就先重写再返回。'
+        compact ? '返回 JSON 前逐条自检：每位学生的六个字段是否完整、内容有据、身份准确；程序将按默认模板组装正文。'
+          : '返回 JSON 前逐条自检：每条 feedback 是否保留了模板结构和固定句；不符合就先重写再返回。'
       ].filter(Boolean).join('\n')
     }
   ]
@@ -3713,6 +3767,8 @@ function buildUserContent(payload, courseware) {
 }
 
 function buildPlainPrompt(payload, courseware, options = {}) {
+  const compact = isCompactFeedbackEligible(payload)
+  const performanceField = compact ? 'templateFields.performanceText' : 'feedback'
   const includeImage = options.includeImage !== false
   const coursewareLines = []
 
@@ -3769,19 +3825,21 @@ function buildPlainPrompt(payload, courseware, options = {}) {
     JSON.stringify(payload.students, null, 2),
     '',
     '请严格返回 JSON，且只能返回 JSON，不要解释，不要使用 Markdown。',
-    'JSON 格式必须是：{"feedbacks":[{"studentId":"...","name":"...","feedback":"...","templateFields":{"courseContent":"...","courseKnowledgePoint":"...","performanceText":"...","personalizedRemark":"...","learningSuggestion":"...","subject":"..."}}]}',
+    compact ? buildCompactFeedbackInstructions()
+      : 'JSON 格式必须是：{"feedbacks":[{"studentId":"...","name":"...","feedback":"...","templateFields":{"courseContent":"...","courseKnowledgePoint":"...","performanceText":"...","personalizedRemark":"...","learningSuggestion":"...","subject":"..."}}]}',
     'studentId 必须原样使用学生表现数据 JSON 中对应学生的 id，name 必须原样使用对应学生的 name。',
     'templateFields 会被程序填入老师模板，所以每个字段都必须针对该学生具体填写，不能空泛；如果能从课件判断科目，请在 templateFields.subject 写入正确科目。',
     payload.feedbackFormat === 'image'
       ? '图片报告文案必须包含从课件深度解析得到的【课程内容】和【学习重点】：【课程内容】用一句不带编号、不列点的完整句子总结本节课件；【学习重点】用 1、2、3 分行列出核心重点。不要用上课日期、时段、课后作业或“教材讲次”替代课程内容。'
       : '',
-    'feedback 必须先套用老师模板，再结合课程内容、课件和该学生表现补全。',
-    '生成每个学生 feedback 前先核对：正文里只能出现当前学生姓名，不能出现其他学生姓名。',
-    '每个 feedback 都必须明确体现对应学生的 performance；keywords 与 remark 非空时，必须把其核心信息改写成自然语句并融入【课堂表现】同一段，不能另起一行、单列关键词或重复。',
+    compact ? '' : 'feedback 必须先套用老师模板，再结合课程内容、课件和该学生表现补全。',
+    `生成每个学生 ${performanceField} 前先核对：正文里只能出现当前学生姓名，不能出现其他学生姓名。`,
+    `每个 ${performanceField} 都必须明确体现对应学生的 performance；keywords 与 remark 非空时，必须把其核心信息改写成自然语句并融入【课堂表现】同一段，不能另起一行、单列关键词或重复。`,
     '一对一学生数据里若 personality 或 habit 非空，必须结合这些长期档案信息给出更贴合该学生的表达和建议。',
-    '每个 feedback 至少写入 1 个本节课/课件中的具体知识点。',
+    `每个 ${performanceField} 至少写入 1 个本节课/课件中的具体知识点。`,
     '不同学生不要套用完全相同的句子。',
-    '返回 JSON 前逐条自检：每条 feedback 是否保留了模板结构和固定句；不符合就先重写再返回。'
+    compact ? '返回 JSON 前逐条自检：每位学生的六个字段是否完整、内容有据、身份准确；程序将按默认模板组装正文。'
+      : '返回 JSON 前逐条自检：每条 feedback 是否保留了模板结构和固定句；不符合就先重写再返回。'
   ].filter(Boolean).join('\n')
 }
 
@@ -3947,8 +4005,9 @@ function buildDebugSummary(payload, courseware) {
   }
 }
 
-function parseFeedbackResponse(response, provider) {
-  const parsed = parseJsonText(extractAIResponseText(response), { strict: true })
+function parseFeedbackResponse(response, provider, payload = null) {
+  const raw = parseJsonText(extractAIResponseText(response), { strict: true })
+  const parsed = payload ? expandCompactFeedbackResponse(raw, payload) : raw
   if (!Array.isArray(parsed.feedbacks) || !parsed.feedbacks.some((item) => item && trim(item.feedback))) {
     throw Object.assign(new Error('AI 未返回可用的学生反馈'), { code: 'AI_FEEDBACK_INCOMPLETE' })
   }
@@ -4852,8 +4911,9 @@ function waitForRetry(attempt) {
   return new Promise((resolve) => setTimeout(resolve, 700 * (attempt + 1)))
 }
 
-function startJsonHeartbeat(res) {
+function startJsonHeartbeat(res, options = {}) {
   const heartbeat = {
+    events: options.events === true,
     timer: null,
     stopped: false,
     response: res,
@@ -4861,7 +4921,7 @@ function startJsonHeartbeat(res) {
   }
   const writeHeartbeat = (chunkSize = JSON_HEARTBEAT_CHUNK_SIZE) => {
     if (heartbeat.stopped || res.writableEnded || res.destroyed) return
-    res.write(`${' '.repeat(chunkSize)}\n`)
+    res.write(heartbeat.events ? `: ${' '.repeat(chunkSize)}\n\n` : `${' '.repeat(chunkSize)}\n`)
   }
 
   res.status(200)
@@ -4869,6 +4929,7 @@ function startJsonHeartbeat(res) {
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
   res.setHeader('Cache-Control', 'no-cache, no-transform')
   res.setHeader('X-Accel-Buffering', 'no')
+  if (heartbeat.events) res.setHeader('X-Feedback-Stream', 'events')
   if (typeof res.flushHeaders === 'function') res.flushHeaders()
 
   writeHeartbeat(JSON_HEARTBEAT_INITIAL_CHUNK_SIZE)
@@ -4894,11 +4955,15 @@ function sendJsonResult(res, payload, heartbeat = null, status = 200) {
   if (res.writableEnded || res.destroyed) return
 
   if (heartbeat) {
-    res.end(JSON.stringify(payload))
+    res.end(heartbeat.events ? `event: ${payload.error ? 'error' : 'result'}\ndata: ${JSON.stringify(payload)}\n\n` : JSON.stringify(payload))
     return
   }
 
   res.status(status).json(payload)
+}
+
+function writeGenerationProgress(res, snapshot) {
+  if (!res.writableEnded && !res.destroyed) res.write(`event: progress\ndata: ${JSON.stringify(snapshot)}\n\n`)
 }
 
 function getUserFacingError(error) {
