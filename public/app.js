@@ -156,6 +156,8 @@ const state = {
 
 const els = {}
 const generationProgress = { startedAt: null, timer: null, message: '' }
+const imageReportMathReady = new WeakMap()
+let mathTypesetQueue = Promise.resolve()
 
 function createEmptyPaperState() {
   return {
@@ -4461,6 +4463,12 @@ function setScoreRateStatisticsVisible(visible) {
 
 function renderImageReport(payload = null) {
   if (!els.imageReportPanel || !els.imageReportPreview) return
+  const previousSheets = typeof els.imageReportPreview.querySelectorAll === 'function'
+    ? Array.from(els.imageReportPreview.querySelectorAll('[data-image-report-sheet]'))
+    : []
+  if (previousSheets.length) queueMathTypeset(() => {
+    if (window.MathJax && window.MathJax.typesetClear) window.MathJax.typesetClear(previousSheets)
+  }).catch(() => {})
 
   const shouldShow = isImageFeedbackMode()
     && state.feedbacks.length
@@ -4518,6 +4526,69 @@ function renderImageReport(payload = null) {
       })}
     </div>
   `).join('')
+  if (typeof els.imageReportPreview.querySelectorAll === 'function') {
+    els.imageReportPreview.querySelectorAll('[data-image-report-sheet]').forEach((sheet) => {
+      prepareImageReportMath(sheet).catch((error) => {
+        if (sheet.isConnected) showToast(error.message)
+      })
+    })
+  }
+}
+
+function queueMathTypeset(task) {
+  const pending = mathTypesetQueue.then(task)
+  mathTypesetQueue = pending.catch(() => {})
+  return pending
+}
+
+function hasImageReportMath(sheet) {
+  return /\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]|\$\$[\s\S]*?\$\$|(^|[^\\])\$[^\n$]+\$/.test(sheet.textContent || '')
+}
+
+async function getImageReportMathJax() {
+  let mathJax = window.MathJax
+  if (!mathJax || (!mathJax.typesetPromise && !(mathJax.startup && mathJax.startup.promise))) {
+    const script = document.querySelector('#mathjaxScript')
+    if (!script || script.dataset.loadState) throw new Error('公式排版组件加载失败，请刷新后重试；暂不能导出含公式的图片。')
+    await new Promise((resolve, reject) => {
+      const cleanup = () => {
+        script.removeEventListener('load', loaded)
+        script.removeEventListener('error', failed)
+      }
+      const loaded = () => { cleanup(); resolve() }
+      const failed = () => { cleanup(); reject(new Error('公式排版组件加载失败，请刷新后重试；暂不能导出含公式的图片。')) }
+      script.addEventListener('load', loaded, { once: true })
+      script.addEventListener('error', failed, { once: true })
+    })
+    mathJax = window.MathJax
+  }
+  if (mathJax && mathJax.startup && mathJax.startup.promise) {
+    try { await mathJax.startup.promise } catch {
+      throw new Error('公式排版组件初始化失败，请刷新后重试；暂不能导出含公式的图片。')
+    }
+  }
+  if (!mathJax || typeof mathJax.typesetPromise !== 'function') throw new Error('公式排版组件尚未就绪，请刷新后重试；暂不能导出含公式的图片。')
+  return mathJax
+}
+
+function prepareImageReportMath(sheet) {
+  if (imageReportMathReady.has(sheet)) return imageReportMathReady.get(sheet)
+  const pending = queueMathTypeset(async () => {
+    if (!sheet.isConnected) throw new Error('报告内容已更新，请重新导出当前报告。')
+    if (!hasImageReportMath(sheet)) return
+    const mathJax = await getImageReportMathJax()
+    if (!sheet.isConnected) throw new Error('报告内容已更新，请重新导出当前报告。')
+    try {
+      await mathJax.typesetPromise([sheet])
+    } catch (error) {
+      throw new Error('公式排版失败，请检查公式内容或刷新后重试；图片尚未导出。')
+    }
+    if (sheet.querySelector('mjx-merror, [data-mjx-error], [data-mml-node="merror"]') || hasImageReportMath(sheet)) {
+      throw new Error('部分公式未能正常排版，请检查公式内容后重试；图片尚未导出。')
+    }
+  })
+  imageReportMathReady.set(sheet, pending)
+  return pending
 }
 
 function renderImageReportSheet(options) {
@@ -4829,12 +4900,18 @@ async function downloadImageReport() {
     return
   }
 
-  for (const [index, sheet] of sheets.entries()) {
-    const blob = await renderImageReportBlob(sheet)
-    if (blob) {
+  const button = els.downloadImageReportBtn
+  if (button) button.disabled = true
+  try {
+    for (const [index, sheet] of sheets.entries()) {
+      const blob = await renderImageReportBlob(sheet)
       const name = sheet.dataset.reportName || `报告${index + 1}`
       downloadBlob(blob, `${sanitizeFileName(name)}课程反馈报告.png`)
     }
+  } catch (error) {
+    showToast(error.message || '图片导出失败，请稍后重试')
+  } finally {
+    if (button) button.disabled = false
   }
 }
 
@@ -4877,7 +4954,8 @@ async function copyImageReport(sheet, button = null) {
     ])
     showToast('图片已复制')
   } catch (error) {
-    const blob = await blobPromise.catch(() => null)
+    let renderingError = null
+    const blob = await blobPromise.catch((failure) => { renderingError = failure; return null })
     if (blob) {
       try {
         await navigator.clipboard.write([
@@ -4889,7 +4967,7 @@ async function copyImageReport(sheet, button = null) {
         showToast('当前浏览器不允许直接复制图片，已自动下载')
       }
     } else {
-      showToast('当前浏览器不允许直接复制图片，请使用导出图片')
+      showToast(renderingError ? renderingError.message : '当前浏览器不允许直接复制图片，请使用导出图片')
     }
   } finally {
     if (button) {
@@ -4900,9 +4978,17 @@ async function copyImageReport(sheet, button = null) {
 }
 
 async function renderImageReportBlob(sheet) {
-  const canvas = await window.html2canvas(sheet, { scale: 2, backgroundColor: '#ffffff' })
-  return new Promise((resolve) => {
-    canvas.toBlob((blob) => resolve(blob), 'image/png')
+  await prepareImageReportMath(sheet)
+  if (document.fonts && document.fonts.ready) await document.fonts.ready
+  if (!sheet.isConnected) throw new Error('报告内容已更新，请重新导出当前报告。')
+  const canvas = await window.html2canvas(sheet, {
+    scale: 2,
+    backgroundColor: '#ffffff',
+    // Keep screen-reader MathML on the page, but only paint its visible SVG once.
+    ignoreElements: (element) => element.localName === 'mjx-assistive-mml'
+  })
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('图片导出失败，请稍后重试')), 'image/png')
   })
 }
 
@@ -5139,7 +5225,7 @@ function sanitizeQuestionSvg(svgText) {
 function renderQuestionMath() {
   if (!window.MathJax || !window.MathJax.typesetPromise || !els.questionPreviewPaper) return
 
-  window.MathJax.typesetPromise([els.questionPreviewPaper]).catch(() => {})
+  queueMathTypeset(() => window.MathJax.typesetPromise([els.questionPreviewPaper])).catch(() => {})
 }
 
 function updateQuestionFromEditor(event) {
