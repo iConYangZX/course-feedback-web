@@ -5,6 +5,7 @@ const path = require('node:path')
 const os = require('node:os')
 const AdmZip = require('adm-zip')
 const { createCoursewareSummary } = require('../lib/courseware-summary')
+const { extractSelectedPdfPages } = require('../lib/pdf-selected-pages')
 
 const source = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8')
 function load(names, dependencies = {}) {
@@ -27,6 +28,7 @@ const longText = `课程正文开始。${'完整知识点与例题。'.repeat(50
 function api(overrides = {}) {
   return load(extractionNames, {
     AdmZip,
+    extractSelectedPdfPages,
     pdfParse: async () => ({ text: longText }),
     extractPdfImageText: async () => ({ text: '', pageCount: 0 }),
     ...overrides

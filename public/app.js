@@ -449,6 +449,7 @@ function bindEvents() {
   }
   if (els.classMaterialModeSelect) els.classMaterialModeSelect.addEventListener('change', renderClassMaterialControls)
   if (els.classTextbookInput) els.classTextbookInput.addEventListener('change', handleClassTextbookChange)
+  if (els.classLectureSelect) els.classLectureSelect.addEventListener('change', handleClassLectureChange)
   if (els.exitTestInput) els.exitTestInput.addEventListener('change', handleExitTestFileChange)
   if (els.exitTestLectureSelect) els.exitTestLectureSelect.addEventListener('change', () => {
     state.exitTest.selectedLectureIndex = els.exitTestLectureSelect.value
@@ -4470,27 +4471,21 @@ function renderImageReport(payload = null) {
     return
   }
 
-  const selectedClass = getSelectedClass()
-  const selectedProfile = getSelectedOneProfile()
   const reportPayload = payload
     || state.lastGeneratedPayload
     || (state.pendingTeachingApplication && state.pendingTeachingApplication.payload)
     || buildGeneratePayload()
     || {}
   const reportDate = reportPayload.lessonDate ? getDateFromKey(reportPayload.lessonDate) : new Date()
-  const lessonTitle = (reportPayload.lessonTitle || els.lessonTitleInput.value.trim() || '').trim()
-  const homeworkText = reportPayload.homework || (els.homeworkInput ? els.homeworkInput.value.trim() : '')
-  const students = Array.isArray(reportPayload.students) && reportPayload.students.length
-    ? reportPayload.students
-    : (state.mode === 'oneOnOne'
-        ? getWorkingStudents()
-        : (selectedClass ? selectedClass.students : []))
+  const lessonTitle = String(reportPayload.lessonTitle || '').trim()
+  const homeworkText = String(reportPayload.homework || '')
+  const students = Array.isArray(reportPayload.students) ? reportPayload.students : []
   const reportScores = buildReportScoreRows(students, reportPayload.exitTest)
   const isClassOverall = reportPayload.feedbackScope === 'class'
   const individualFeedbacks = normalizeGeneratedFeedbacksForPayload(state.feedbacks, reportPayload)
   const reportItems = isClassOverall
     ? [{
-        name: reportPayload.className || (selectedClass && selectedClass.name) || '班级整体',
+        name: reportPayload.className || (state.feedbacks[0] && state.feedbacks[0].name) || '班级整体',
         feedback: state.feedbacks.map((item) => item.feedback).join('\n\n'),
         templateFields: state.feedbacks[0] && state.feedbacks[0].templateFields,
         scope: 'class'
@@ -4519,9 +4514,7 @@ function renderImageReport(payload = null) {
         reportPayload,
         lessonTitle,
         homeworkText,
-        reportScores,
-        selectedClass,
-        selectedProfile
+        reportScores
       })}
     </div>
   `).join('')
@@ -4535,9 +4528,7 @@ function renderImageReportSheet(options) {
     reportPayload,
     lessonTitle,
     homeworkText,
-    reportScores,
-    selectedClass,
-    selectedProfile
+    reportScores
   } = options
   const reportSections = parseFeedbackReportSections(item.feedback)
   const templateFields = item.templateFields && typeof item.templateFields === 'object' ? item.templateFields : {}
@@ -4545,7 +4536,7 @@ function renderImageReportSheet(options) {
   const courseContentText = normalizeImageReportCourseText(
     reportSections.courseContent
       || templateFields.courseContent
-      || getManualCourseNoteForImageReport()
+      || reportPayload.courseNote
       || '本节课围绕课件核心内容进行学习。'
   )
   const focusText = normalizeReportText(
@@ -4569,8 +4560,9 @@ function renderImageReportSheet(options) {
   ].filter(Boolean)
   const performanceText = normalizeReportParagraphText(performanceDetails.join(' '))
   const isIndividual = item.scope !== 'class'
+  const reportMode = reportPayload.mode || state.mode
   const showAllScores = isIndividual
-    && state.mode === 'class'
+    && reportMode === 'class'
     && (reportPayload.showAllScoresInIndividualReports || (els.showAllScoresSelect && els.showAllScoresSelect.value === 'all'))
   const scoreRows = isIndividual
     ? (showAllScores
@@ -4602,10 +4594,10 @@ function renderImageReportSheet(options) {
     : (scoreRows.length > 16
         ? 'with-exit-test exit-test-extra-dense'
         : (scoreRows.length > 8 ? 'with-exit-test exit-test-dense' : 'with-exit-test'))
-  const className = reportPayload.className || (selectedClass && selectedClass.name) || ''
-  const studentName = state.mode === 'oneOnOne'
-    ? ((selectedProfile && selectedProfile.name) || item.name || reportPayload.className || '')
-    : item.name
+  const className = reportPayload.className || ''
+  const payloadStudent = (Array.isArray(reportPayload.students) ? reportPayload.students : [])
+    .find((student) => item.studentId && student.id === item.studentId)
+  const studentName = item.name || (payloadStudent && payloadStudent.name) || ''
 
   return `
     <article class="report-sheet image-report-sheet ${exitTestLayoutClass}" id="${index === 0 ? 'imageReportSheet' : `imageReportSheet-${index}`}" data-image-report-sheet data-report-name="${escapeHtml(studentName || item.name || `报告${index + 1}`)}" data-has-exit-test="${hasScoreRows ? 'true' : 'false'}">
@@ -4621,7 +4613,7 @@ function renderImageReportSheet(options) {
         <div>日期：${reportDate.getFullYear()}年${reportDate.getMonth() + 1}月${reportDate.getDate()}日（${getChineseWeekday(reportDate)}）</div>
         ${reportPayload.timeSlot ? `<div>时段：${escapeHtml(reportPayload.timeSlot)}</div>` : ''}
         ${isIndividual ? `<div>学生：${escapeHtml(studentName)}</div>` : `<div>班级：${escapeHtml(className || item.name)}</div>`}
-        ${isIndividual && className && state.mode === 'class' ? `<div>班级：${escapeHtml(className)}</div>` : ''}
+        ${isIndividual && className && reportMode === 'class' ? `<div>班级：${escapeHtml(className)}</div>` : ''}
         ${lessonTitle ? `<div>课程主题：${escapeHtml(lessonTitle)}</div>` : ''}
       </div>
       <section>
@@ -5475,6 +5467,11 @@ function renderClassLectureSelect() {
   const textbook = selectedClass && selectedClass.materialMode === 'book' ? selectedClass.textbook : null
   const lectures = textbook && Array.isArray(textbook.lectures) ? textbook.lectures : []
   const shouldShow = state.mode === 'class' && selectedClass && selectedClass.materialMode === 'book' && lectures.length
+  const selectionKey = shouldShow ? JSON.stringify([selectedClass.id, textbook.id]) : ''
+  const selectedValue = els.classLectureSelect.dataset.selectionKey === selectionKey
+    ? els.classLectureSelect.value
+    : ''
+  els.classLectureSelect.dataset.selectionKey = selectionKey
 
   els.classLectureField.classList.toggle('hidden', !shouldShow)
   if (!shouldShow) {
@@ -5485,9 +5482,22 @@ function renderClassLectureSelect() {
   els.classLectureSelect.innerHTML = [
     '<option value="">请选择讲次</option>',
     ...lectures.map((lecture, index) => (
-      `<option value="${index}">${escapeHtml(lecture.title || `第 ${index + 1} 讲`)}（第 ${lecture.startPage}-${lecture.endPage} 页）</option>`
+      `<option value="${index}"${String(index) === selectedValue ? ' selected' : ''}>${escapeHtml(lecture.title || `第 ${index + 1} 讲`)}（第 ${lecture.startPage}-${lecture.endPage} 页）</option>`
     ))
   ].join('')
+}
+
+function handleClassLectureChange() {
+  state.feedbacks = []
+  state.lastGeneratedPayload = null
+  state.partialGeneration = null
+  state.activeGeneration = null
+  state.pendingTeachingApplication = null
+  state.debug = null
+  setGenerationStatus(state.generating
+    ? '讲次已切换，上一讲仍在处理中，结束后可生成当前讲次。'
+    : '', state.generating ? 'busy' : '')
+  renderResults()
 }
 
 async function handleClassTextbookChange() {
@@ -6031,11 +6041,13 @@ async function generateFeedback() {
     state.activeGeneration = null
     document.querySelector('#resultsPanel').scrollIntoView({ behavior: 'smooth', block: 'start' })
   } catch (error) {
+    if (progressContext && state.activeGeneration !== progressContext) return
     preserveGenerationProgress(progressContext, error)
     const message = getGenerationErrorMessage(error)
     setGenerationStatus(message, 'error')
     showToast(message)
   } finally {
+    if (progressContext && !state.activeGeneration && !state.lastGeneratedPayload) setGenerationStatus('', '')
     setGenerating(false)
   }
 }
@@ -6119,11 +6131,13 @@ async function retryIncompleteFeedbacks() {
     applyGenerationResult(data, payload, partial.payload, partial.formData, progressContext.feedbacks)
     state.activeGeneration = null
   } catch (error) {
+    if (state.activeGeneration !== progressContext) return
     preserveGenerationProgress(progressContext, error)
     const message = `${getGenerationErrorMessage(error)} 已完成的 ${progressContext.feedbacks.length} 条反馈仍保留，可再次补试。`
     setGenerationStatus(message, 'error')
     showToast(message)
   } finally {
+    if (!state.activeGeneration && !state.lastGeneratedPayload) setGenerationStatus('', '')
     setGenerating(false)
   }
 }
@@ -6357,7 +6371,7 @@ function buildGeneratePayload() {
       grade: selectedClass.grade,
       template: currentTemplate,
       generationInstruction,
-      lessonTitle,
+      lessonTitle: lessonTitle || (selectedLecture && selectedLecture.title) || '',
       lessonDate: schedule.date,
       lessonDateText: schedule.dateText,
       timeSlot: schedule.timeSlot,
@@ -6376,6 +6390,9 @@ function buildGeneratePayload() {
       ...(exitTest ? { exitTest } : {}),
       materialId: hasStoredMaterial ? selectedClass.textbook.id : '',
       selectedPdfPages: selectedLecture ? buildPageRange(selectedLecture.startPage, selectedLecture.endPage) : [],
+      ...(selectedLecture ? { selectedCoursewareLecture: {
+        title: selectedLecture.title || '', startPage: selectedLecture.startPage, endPage: selectedLecture.endPage
+      } } : {}),
       students: classStudents
     }
   }
@@ -7683,10 +7700,20 @@ function getSelectedClass() {
 }
 
 function getSelectedTextbookLecture(classInfo = getSelectedClass()) {
-  if (!classInfo || !classInfo.textbook || !Array.isArray(classInfo.textbook.lectures)) return null
-  const index = Number(els.classLectureSelect && els.classLectureSelect.value)
-  if (!Number.isInteger(index)) return null
-  return classInfo.textbook.lectures[index] || null
+  if (!classInfo || classInfo.materialMode !== 'book' || !classInfo.textbook || !Array.isArray(classInfo.textbook.lectures)) return null
+  const select = els.classLectureSelect
+  const value = select && select.value
+  if (value === null || value === undefined || String(value).trim() === '') return null
+  const selectionKey = JSON.stringify([classInfo.id, classInfo.textbook.id])
+  if (select.dataset.selectionKey !== selectionKey) return null
+  const index = Number(value)
+  if (!Number.isInteger(index) || index < 0) return null
+  const lecture = classInfo.textbook.lectures[index]
+  if (!lecture) return null
+  const startPage = Number(lecture.startPage)
+  const endPage = Number(lecture.endPage)
+  if (!Number.isInteger(startPage) || !Number.isInteger(endPage) || startPage < 1 || endPage < startPage) return null
+  return { ...lecture, startPage, endPage }
 }
 
 function buildClassSchedulePayload() {

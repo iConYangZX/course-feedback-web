@@ -57,6 +57,8 @@ test('the cache isolates users, material contents, lesson context, and models', 
     ['extracted text', (args) => { args.material.extractedText = args.material.extractedText.replace('第1组练习', '第一组修订后的练习') }, 1],
     ['lesson title', (args) => { args.payload.lessonTitle = '比例综合应用' }, 6],
     ['lesson note', (args) => { args.payload.courseNote = '重点复习新的单位一' }, 6],
+    ['selected textbook', (args) => { args.payload.materialId = 'different-textbook' }, 6],
+    ['selected chapter', (args) => { args.payload.selectedCoursewareLecture = { title: '第04讲 直线综合', startPage: 85, endPage: 102 }; args.payload.selectedPdfPages = [85, 86] }, 6],
     ['model', (args) => { args.aiConfig.model = 'synthetic-different-model' }, 6]
   ]
   for (const [name, modify, expectedNewCalls] of changes) {

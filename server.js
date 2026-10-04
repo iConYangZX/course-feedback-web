@@ -10,6 +10,7 @@ const AdmZip = require('adm-zip')
 const pdfParse = require('pdf-parse')
 const { fetch, Agent, ProxyAgent } = require('undici')
 const { readAIResponseText } = require('./lib/ai-response-stream')
+const { extractSelectedPdfPages } = require('./lib/pdf-selected-pages')
 const { createCoursewareSummary } = require('./lib/courseware-summary')
 const { AIResultCache } = require('./lib/ai-result-cache')
 const { GenerationProgress } = require('./lib/generation-progress')
@@ -2948,7 +2949,7 @@ async function normalizeCourseware(file, options = {}) {
   const rawExtractedText = hasBrowserSelectedPageContent
     ? clientPdfText
     : (extraction.text || clientPdfText)
-  const extractedText = selectedPdfPages.length && !hasBrowserSelectedPageContent
+  const extractedText = !isPdf && selectedPdfPages.length && !hasBrowserSelectedPageContent
     ? sliceTextByApproxPages(rawExtractedText, selectedPdfPages)
     : rawExtractedText
   const extractionSource = extractedText && hasBrowserSelectedPageContent
@@ -3301,6 +3302,7 @@ async function prepareFeedbackCourseware(courseware, aiConfig, payload = {}, cac
       '同一段的文字与图片可能重复，请综合核对。每页要保留至少一项具体信息；输出精炼但不遗漏主题。',
       '重复知识合并一次并注明覆盖页码，不反复抄写交流讨论、通用验算或课后练习说明。',
       '这些摘要会按顺序汇总，所以只总结当前提供的段落，不推断其他段落。',
+      payload.selectedCoursewareLecture ? `本次只分析教师选定章节：${payload.selectedCoursewareLecture.title}（PDF 第 ${payload.selectedCoursewareLecture.startPage}-${payload.selectedCoursewareLecture.endPage} 页）。不要用相邻章节、目录或下一讲的预告代替本章内容。` : '',
       `课件：${chunk.name || courseware.name || ''}`,
       `分段：${chunk.index}/${chunk.total}`,
       chunk.pageNumbers && chunk.pageNumbers.length ? `页码：${chunk.pageNumbers.join('、')}` : '',
@@ -3318,7 +3320,8 @@ async function prepareFeedbackCourseware(courseware, aiConfig, payload = {}, cac
     // Session-scoped and content-addressed; credentials only enter a one-way
     // digest. A changed file, model or lesson context never reuses old facts.
     const key = crypto.createHash('sha256').update(JSON.stringify([
-      'courseware-summary-v2', cacheScope, aiConfig.provider, aiConfig.baseUrl, aiConfig.model, aiConfig.apiKey,
+      'courseware-summary-v3-exact-pages', cacheScope, aiConfig.provider, aiConfig.baseUrl, aiConfig.model, aiConfig.apiKey,
+      payload.materialId || '', payload.selectedPdfPages || [], payload.selectedCoursewareLecture || null,
       prompt, chunk.maxOutputTokens || 2400, chunk.visionImages.map((image) => image.dataUrl)
     ])).digest('hex')
     return coursewareSummaryCache.getOrCreate(key, generate)
@@ -3683,6 +3686,7 @@ function buildUserContent(payload, courseware) {
         payload.className ? `班级/课程：${payload.className}` : '',
         payload.grade ? `年级：${payload.grade}` : '',
         payload.lessonTitle ? `课程主题：${payload.lessonTitle}` : '',
+        payload.selectedCoursewareLecture ? `教师本次选择章节：${payload.selectedCoursewareLecture.title}（PDF 第 ${payload.selectedCoursewareLecture.startPage}-${payload.selectedCoursewareLecture.endPage} 页）。课程内容、学习重点和课堂表现中的知识点必须依据本章所选页；不要替换成后续章节或上一次课程内容。` : '',
         (payload.lessonDateText || payload.lessonDate) ? `上课日期：${payload.lessonDateText || payload.lessonDate}` : '',
         payload.timeSlot ? `上课时段：${payload.timeSlot}` : '',
         '',
@@ -3801,6 +3805,7 @@ function buildPlainPrompt(payload, courseware, options = {}) {
     payload.className ? `班级/课程：${payload.className}` : '',
     payload.grade ? `年级：${payload.grade}` : '',
     payload.lessonTitle ? `课程主题：${payload.lessonTitle}` : '',
+    payload.selectedCoursewareLecture ? `教师本次选择章节：${payload.selectedCoursewareLecture.title}（PDF 第 ${payload.selectedCoursewareLecture.startPage}-${payload.selectedCoursewareLecture.endPage} 页）。课程内容、学习重点和课堂表现中的知识点必须依据本章所选页；不要替换成后续章节或上一次课程内容。` : '',
     (payload.lessonDateText || payload.lessonDate) ? `上课日期：${payload.lessonDateText || payload.lessonDate}` : '',
     payload.timeSlot ? `上课时段：${payload.timeSlot}` : '',
     '',
@@ -4687,6 +4692,11 @@ function getPdftoppmPath() {
 }
 
 async function extractPdfText(buffer, options = {}) {
+  if (Array.isArray(options.selectedPdfPages) && options.selectedPdfPages.length) {
+    // Selected PDF pages must come from actual page objects. A parse failure
+    // must never fall through to whole-book text or first-page OCR.
+    return extractSelectedPdfPages(buffer, options.selectedPdfPages, { pdfParse })
+  }
   let embeddedText = ''
 
   try {
