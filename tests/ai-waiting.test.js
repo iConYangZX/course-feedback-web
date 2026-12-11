@@ -3,10 +3,12 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const { EventEmitter } = require('node:events')
+const { AsyncLocalStorage } = require('node:async_hooks')
 const { normalizeAIProviderError } = require('../lib/ai-provider-error')
 
 const source = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8')
-const functionNames = ['fetchAI', 'withProxy', 'applyAIModelCompatibility', 'isRetryableAIStatus', 'isRetryableAIError', 'waitForRetry', 'trim', 'startJsonHeartbeat', 'stopJsonHeartbeat', 'sendJsonResult']
+const functionNames = ['fetchAI', 'withProxy', 'applyAIModelCompatibility', 'isRetryableAIStatus', 'isRetryableAIError', 'waitForRetry', 'trim', 'startJsonHeartbeat', 'stopJsonHeartbeat', 'sendJsonResult',
+  'activeGenerationContext', 'throwIfGenerationStopped', 'combineGenerationSignal']
 const declarations = functionNames.map((name) => {
   const match = source.match(new RegExp(`^(?:async )?function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?^\\}`, 'm'))
   assert.ok(match, `real server function ${name} exists`)
@@ -17,13 +19,14 @@ function loadFunctions(fetchStub) {
   const dispatcher = { name: 'test-ai-dispatcher' }
   const dependencies = {
     normalizeAIProviderError,
+    generationContext: new AsyncLocalStorage(),
     fetch: fetchStub,
     aiDispatcher: dispatcher,
     AI_REQUEST_RETRY_COUNT: 2,
     JSON_HEARTBEAT_INTERVAL_MS: 12000,
     JSON_HEARTBEAT_CHUNK_SIZE: 16384,
     JSON_HEARTBEAT_INITIAL_CHUNK_SIZE: 65536,
-    AbortSignal: { timeout() { throw new Error('An automatic AI deadline must never be installed') } }
+    AbortSignal: { any: AbortSignal.any.bind(AbortSignal), timeout() { throw new Error('An automatic AI deadline must never be installed') } }
   }
   const funcs = new Function(...Object.keys(dependencies), `${declarations}; return { ${functionNames.join(',')} }`)(...Object.values(dependencies))
   return { ...funcs, dispatcher }

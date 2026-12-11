@@ -31,7 +31,7 @@ function harness() {
   const { state, els } = vm.runInContext('({ state, els })', context)
   const bindingSource = source.slice(source.indexOf('function bindEvents()'), source.indexOf('async function checkAccessStatus()'))
   for (const match of bindingSource.matchAll(/els\.(\w+)/g)) els[match[1]] = element()
-  for (const key of ['lessonTitleInput', 'courseNoteInput', 'generationInstructionInput', 'templateInput', 'classLectureField', 'generationStatus', 'partialFeedbackNotice', 'resultNote', 'teachingApplyBar']) els[key] = element()
+  for (const key of ['lessonTitleInput', 'courseNoteInput', 'generationInstructionInput', 'templateInput', 'classLectureField', 'classLectureSummary', 'generationStatus', 'partialFeedbackNotice', 'resultNote', 'teachingApplyBar']) els[key] = element()
   els.classLectureSelect = element(true)
   els.modeButtons = []
   els.teachingTabs = []
@@ -62,6 +62,116 @@ function harness() {
     select(value) { els.classLectureSelect.value = value; els.classLectureSelect.listeners.get('change')() } }
 }
 const success = { response: { ok: true, status: 200 }, data: { feedbacks: [{ studentId: 's1', name: '合成学生', feedback: '本讲真实反馈' }] } }
+
+function toggleMultiple(h, enabled = true) {
+  h.els.classLectureMultiToggle.checked = enabled
+  h.els.classLectureMultiToggle.listeners.get('change')()
+}
+
+function checkLecture(h, index, checked = true) {
+  h.els.classLectureChoices.listeners.get('change')({ target: { dataset: { classLectureIndex: String(index) }, checked } })
+}
+
+test('two adjacent lectures submit one combined image-feedback request and preserve each chapter identity', async () => {
+  const h = harness()
+  h.select('3')
+  toggleMultiple(h)
+  checkLecture(h, 4)
+  h.context.renderClassLectureSelect()
+  h.context.renderClassLectureSelect()
+  h.els.feedbackFormatSelect.value = 'image'
+  let posted
+  h.context.requestFeedbackGeneration = async (formData) => { posted = JSON.parse(formData.get('payload')); return success }
+  await h.context.generateFeedback()
+  assert.deepEqual(posted.selectedCoursewareLectures, [
+    { title: '第04讲 直线综合', startPage: 85, endPage: 102 },
+    { title: '第05讲 后续章节', startPage: 103, endPage: 126 }
+  ])
+  assert.equal(posted.selectedCoursewareLecture, undefined, 'no invented continuous single-chapter identity')
+  assert.deepEqual(posted.selectedPdfPages, Array.from({ length: 42 }, (_, index) => index + 85))
+  assert.equal(posted.lessonTitle, '第04讲 直线综合、第05讲 后续章节')
+  assert.match(posted.courseNote, /第04讲.*第 85-102 页.*第05讲.*第 103-126 页/)
+  assert.match(posted.courseNote, /老师补充原文/)
+  assert.equal(posted.generationInstruction, '请保持温和语气')
+  assert.equal(posted.students.length, 1, 'one result per student, not per lecture')
+  assert.match(h.els.classLectureSummary.textContent, /已选 2.*42 页/)
+  assert.ok(h.els.classLectureSelect.classList.contains('hidden'))
+})
+
+test('nonadjacent lectures never include intermediate pages or lose teacher-authored course titles', () => {
+  const h = harness()
+  toggleMultiple(h)
+  checkLecture(h, 2)
+  checkLecture(h, 0)
+  h.els.lessonTitleInput.value = '老师自定的双讲复习课'
+  const payload = h.context.buildGeneratePayload()
+  assert.deepEqual(Array.from(payload.selectedPdfPages), [...Array.from({ length: 28 }, (_, i) => i + 1), ...Array.from({ length: 29 }, (_, i) => i + 56)])
+  assert.ok(payload.selectedPdfPages.every((page) => page < 29 || page > 55))
+  assert.deepEqual(Array.from(payload.selectedCoursewareLectures, (lecture) => lecture.title), ['第01讲', '第03讲'])
+  assert.equal(payload.lessonTitle, '老师自定的双讲复习课')
+})
+
+test('overlapping whole-chapter and subsection selections read each physical page only once', () => {
+  const h = harness()
+  h.classInfo.textbook.lectures = [
+    { title: '第一章 基础计算', startPage: 2, endPage: 41 },
+    { title: '1.1 一元二次方程', startPage: 2, endPage: 11 },
+    { title: '1.2 一元二次不等式', startPage: 12, endPage: 20 }
+  ]
+  h.context.renderClassLectureSelect()
+  toggleMultiple(h)
+  checkLecture(h, 0)
+  checkLecture(h, 1)
+  const payload = h.context.buildGeneratePayload()
+  assert.equal(payload.selectedPdfPages.length, 40)
+  assert.equal(new Set(payload.selectedPdfPages).size, 40)
+  assert.match(h.els.classLectureSummary.textContent, /40 页/)
+})
+
+test('clearing every multi-selection requires a new choice and switching back to single keeps the first checked lecture', () => {
+  const h = harness()
+  h.select('3')
+  toggleMultiple(h)
+  checkLecture(h, 4)
+  toggleMultiple(h, false)
+  assert.deepEqual(JSON.parse(JSON.stringify(h.context.buildGeneratePayload().selectedCoursewareLecture)),
+    { title: '第04讲 直线综合', startPage: 85, endPage: 102 })
+  assert.equal(h.context.buildGeneratePayload().selectedCoursewareLectures, undefined)
+  toggleMultiple(h)
+  checkLecture(h, 3, false)
+  assert.equal(h.context.buildGeneratePayload(), null)
+  assert.match(h.els.classLectureSummary.textContent, /勾选本节课/)
+  assert.equal(h.context.getSelectedTextbookLecture(), null)
+})
+
+test('multi-selection ownership resets when the class or textbook changes and cannot borrow the old indices', () => {
+  const h = harness()
+  toggleMultiple(h)
+  checkLecture(h, 0)
+  checkLecture(h, 1)
+  h.state.classes.push({ ...h.classInfo, id: 'class-b' })
+  h.state.selectedClassId = 'class-b'
+  assert.equal(h.context.getSelectedTextbookLectures().length, 0)
+  h.context.renderClassLectureSelect()
+  assert.equal(h.state.classLectureSelection.multiple, false)
+  assert.equal(h.context.buildGeneratePayload(), null)
+})
+
+test('multi-selection changes invalidate previous feedback and class summary still generates one combined report', () => {
+  const h = harness()
+  h.select('0')
+  h.state.feedbacks = success.data.feedbacks
+  h.state.lastGeneratedPayload = h.context.buildGeneratePayload()
+  toggleMultiple(h)
+  checkLecture(h, 1)
+  assert.equal(h.state.feedbacks.length, 0)
+  assert.equal(h.state.lastGeneratedPayload, null)
+  h.els.feedbackScopeSelect.value = 'class'
+  const payload = h.context.buildGeneratePayload()
+  assert.equal(payload.students.length, 1)
+  assert.equal(payload.students[0].performance, '班级整体反馈')
+  assert.equal(payload.selectedCoursewareLectures.length, 2)
+})
 
 test('empty chapter choice does not silently select the first chapter or submit a request', async () => {
   const h = harness()

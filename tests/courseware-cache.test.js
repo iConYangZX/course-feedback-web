@@ -4,10 +4,10 @@ const fs = require('node:fs')
 const path = require('node:path')
 const crypto = require('node:crypto')
 const { AIResultCache } = require('../lib/ai-result-cache')
-const { createCoursewareSummary } = require('../lib/courseware-summary')
+const { createCoursewareSummary, buildCoursewareSummaryChunks } = require('../lib/courseware-summary')
 
 const source = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8')
-const names = ['prepareFeedbackCourseware', 'getCoursewareVisionImages']
+const names = ['prepareFeedbackCourseware', 'getCoursewareVisionImages', 'activeGenerationContext', 'runWithGenerationContext', 'throwIfGenerationStopped']
 const declarations = names.map((name) => {
   const match = source.match(new RegExp(`^(?:async )?function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?^\\}`, 'm'))
   assert.ok(match, `production function ${name} exists`)
@@ -15,8 +15,13 @@ const declarations = names.map((name) => {
 }).join('\n')
 
 function load(requestTeachingTextAI) {
-  return new Function('requestTeachingTextAI', 'createCoursewareSummary', 'coursewareSummaryCache', 'crypto',
-    `${declarations}; return prepareFeedbackCourseware`)(requestTeachingTextAI, createCoursewareSummary, new AIResultCache(), crypto)
+  const dependencies = {
+    requestTeachingTextAI, createCoursewareSummary, buildCoursewareSummaryChunks,
+    coursewareSummaryCache: new AIResultCache(), coursewareFactsStore: undefined,
+    generationContext: undefined, FEEDBACK_BATCH_SIZE: 3, crypto,
+    assertCoursewareEvidence: require('../lib/courseware-evidence').assertCoursewareEvidence
+  }
+  return new Function('dependencies', `const { ${Object.keys(dependencies).join(', ')} } = dependencies;\n${declarations}; return prepareFeedbackCourseware`)(dependencies)
 }
 
 const config = { provider: 'custom', model: 'gpt-5.6-sol', baseUrl: 'https://synthetic.invalid/v1', apiKey: 'test-only-not-a-real-key' }
@@ -50,15 +55,33 @@ test('changing only the same user’s roster from 14 to 20 reuses all six summar
   assert.equal(second.summaryStats.coveredImageCount, 32)
 })
 
-test('the cache isolates users, material contents, lesson context, and models', async (t) => {
+test('combined lectures retain both analysis scopes, reuse facts across rosters and invalidate when either lecture changes', async () => {
+  const prompts = []
+  const prepare = load(async (prompt, config, options) => {
+    prompts.push(prompt)
+    return `摘要覆盖：${options.images.map((image) => image.pageNumber).join('、')}页`
+  })
+  const chapters = [{ title: '第一讲 方程', startPage: 1, endPage: 4 }, { title: '第二讲 函数', startPage: 5, endPage: 8 }]
+  const payload = { ...lesson(14), selectedPdfPages: Array.from({ length: 8 }, (_, i) => i + 1), selectedCoursewareLectures: chapters }
+  await prepare(fixture(8), config, payload, 'user-a')
+  const initialCalls = prompts.length
+  assert.equal(initialCalls, 2)
+  assert.ok(prompts.every((prompt) => /第一讲 方程/.test(prompt) && /第二讲 函数/.test(prompt) && /未选页面不属于授课范围/.test(prompt)))
+  await prepare(fixture(8), config, { ...payload, students: lesson(20).students }, 'user-a')
+  assert.equal(prompts.length, initialCalls)
+  await prepare(fixture(8), config, { ...payload, selectedCoursewareLectures: [chapters[0], { ...chapters[1], title: '第二讲 修订后的函数' }] }, 'user-a')
+  assert.equal(prompts.length, initialCalls * 2)
+})
+
+test('the cache isolates users, contents, selected chapters, and models while reusing facts across lesson metadata', async (t) => {
   const changes = [
     ['user', (args) => { args.scope = 'user-b' }, 6],
     ['image content', (args) => { args.material.visionImages[0].dataUrl += '-changed' }, 1],
     ['extracted text', (args) => { args.material.extractedText = args.material.extractedText.replace('第1组练习', '第一组修订后的练习') }, 1],
-    ['lesson title', (args) => { args.payload.lessonTitle = '比例综合应用' }, 6],
-    ['lesson note', (args) => { args.payload.courseNote = '重点复习新的单位一' }, 6],
-    ['selected textbook', (args) => { args.payload.materialId = 'different-textbook' }, 6],
-    ['selected chapter', (args) => { args.payload.selectedCoursewareLecture = { title: '第04讲 直线综合', startPage: 85, endPage: 102 }; args.payload.selectedPdfPages = [85, 86] }, 6],
+    ['lesson title', (args) => { args.payload.lessonTitle = '比例综合应用' }, 0],
+    ['lesson note', (args) => { args.payload.courseNote = '重点复习新的单位一' }, 0],
+    ['selected textbook identifier', (args) => { args.payload.materialId = 'different-textbook' }, 0],
+    ['selected chapter', (args) => { args.payload.selectedCoursewareLecture = { title: '第04讲 直线综合', startPage: 85, endPage: 102 }; args.payload.selectedPdfPages = Array.from({ length: 32 }, (_, index) => index + 85); args.payload.selectedCoursewareLecture.endPage = 116; args.material.selectedPdfPages = args.payload.selectedPdfPages; args.material.extractedText = args.material.extractedText.replace(/第(\d+)页/g, (_, number) => `第${Number(number) + 84}页`); args.material.visionImages.forEach((image) => { image.pageNumber += 84; image.name = `page-${image.pageNumber}.jpg` }) }, 6],
     ['model', (args) => { args.aiConfig.model = 'synthetic-different-model' }, 6]
   ]
   for (const [name, modify, expectedNewCalls] of changes) {
@@ -70,7 +93,7 @@ test('the cache isolates users, material contents, lesson context, and models', 
       const args = { material: fixture(), aiConfig: { ...config }, payload: lesson(20), scope: 'user-a' }
       modify(args)
       await prepare(args.material, args.aiConfig, args.payload, args.scope)
-      assert.equal(calls, 6 + expectedNewCalls, `${name} must invalidate the affected cached facts`)
+      assert.equal(calls, 6 + expectedNewCalls, `${name} should ${expectedNewCalls ? 'invalidate affected' : 'reuse existing'} textbook facts`)
     })
   }
 })

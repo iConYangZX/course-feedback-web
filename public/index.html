@@ -97,6 +97,30 @@
       </aside>
 
       <main class="workspace">
+        <div id="personalBanner" class="personal-banner hidden">
+          <div><strong>教学系统 · 个人版</strong><span>在本机运行，使用你连接的 ChatGPT 账号。</span></div>
+          <a href="https://course-feedback-web.onrender.com" target="_blank" rel="noopener noreferrer">打开正式版 ↗</a>
+        </div>
+
+        <section id="chatgptPanel" class="config-panel personal-chatgpt-panel hidden" aria-labelledby="chatgptHeading">
+          <div class="panel-heading">
+            <div><p class="eyebrow">Personal · ChatGPT</p><h1 id="chatgptHeading">连接我的 ChatGPT</h1></div>
+            <span id="chatgptConnectionState" class="config-state">正在检查</span>
+          </div>
+          <p id="chatgptAccount" class="personal-account"></p>
+          <p id="chatgptMessage" class="personal-connection-message" role="status" aria-live="polite">正在检查 ChatGPT 连接状态…</p>
+          <label class="field">
+            <span>使用的模型</span>
+            <select id="chatgptModelSelect" disabled><option value="">连接后选择可用模型</option></select>
+          </label>
+          <div class="panel-actions personal-connection-actions">
+            <a id="chatgptLoginLink" class="primary-button" href="/api/chatgpt/login">登录 ChatGPT</a>
+            <button id="chatgptRefreshBtn" class="secondary-button" type="button">刷新连接状态</button>
+            <a id="chatgptUsageLink" class="personal-settings-link" href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">用量与使用设置 ↗</a>
+            <button id="chatgptLogoutBtn" class="secondary-button hidden" type="button">断开连接</button>
+          </div>
+        </section>
+
         <section class="admin-panel hidden" id="adminPanel">
           <div class="panel-heading">
             <div>
@@ -211,6 +235,13 @@
               <input id="classNameInput" type="text" placeholder="例如：高一数学A班" />
             </label>
             <label class="field">
+              <span>班级分类</span>
+              <select id="classCategorySelect">
+                <option value="regular">常规班</option>
+                <option value="fullTime">全日制</option>
+              </select>
+            </label>
+            <label class="field">
               <span>年级</span>
               <select id="gradeSelect">
                 <option>初一</option>
@@ -250,6 +281,51 @@
           <div class="panel-actions">
             <button class="primary-button" id="saveClassBtn" type="button">保存班级</button>
           </div>
+        </section>
+
+        <section class="setup-panel class-only" id="attendancePanel" aria-labelledby="attendanceHeading">
+          <div class="panel-heading">
+            <div><p class="eyebrow">Class Attendance</p><h1 id="attendanceHeading">课前签到</h1></div>
+          </div>
+          <section class="class-schedule-panel" id="classSchedulePanel">
+            <div class="field class-date-field">
+              <span>上课日期</span>
+              <button class="date-picker-trigger" id="classDateToggleBtn" type="button" aria-expanded="false" aria-controls="classCalendarPopup">
+                <span id="classDateSelectedText">今天</span>
+                <strong>选择日期</strong>
+              </button>
+            </div>
+            <label class="field class-time-field">
+              <span>上课时段</span>
+              <select id="classTimeSlotSelect" aria-label="上课时段">
+                <option value="" selected>暂不填写</option>
+                <option value="8-10">8-10</option>
+                <option value="10-12">10-12</option>
+                <option value="14-16">14-16</option>
+                <option value="16-18">16-18</option>
+                <option value="custom">自定义时间段</option>
+              </select>
+              <input id="classCustomTimeInput" class="hidden" type="text" maxlength="80" placeholder="例如：19:00—20:30" aria-label="自定义上课时间段" />
+              <span id="classTimeSlotHint" class="class-time-hint hidden"></span>
+            </label>
+            <div class="class-calendar hidden" id="classCalendarPopup">
+              <div class="calendar-head">
+                <button class="calendar-nav-button" id="classCalendarPrevBtn" type="button" aria-label="上个月">‹</button>
+                <strong id="classCalendarTitle">本月</strong>
+                <button class="calendar-nav-button" id="classCalendarNextBtn" type="button" aria-label="下个月">›</button>
+              </div>
+              <div class="calendar-weekdays" aria-hidden="true">
+                <span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span>
+              </div>
+              <div class="calendar-grid" id="classCalendarGrid"></div>
+            </div>
+            <div class="class-only attendance-content">
+              <p class="upload-hint">默认全员到课，可改为缺勤或请假。只有到课学生参与本节反馈和出门测。</p>
+              <div id="attendanceTable"></div>
+              <button id="applyAttendanceBtn" class="secondary-button" type="button">应用签到到班级信息</button>
+              <span id="attendanceStatus" role="status"></span>
+            </div>
+          </section>
         </section>
 
         <section class="setup-panel one-only hidden" id="oneProfileSetupPanel">
@@ -340,46 +416,19 @@
                 <span class="file-picker-name" id="coursewareFileName">未选择任何文件</span>
               </div>
             </label>
-            <label class="field hidden" id="classLectureField">
-              <span>选择章节/讲次</span>
+            <div class="field hidden" id="classLectureField">
+              <label for="classLectureSelect">选择章节/讲次</label>
+              <label class="lecture-multi-toggle"><input type="checkbox" id="classLectureMultiToggle" />同时选择多讲</label>
               <select id="classLectureSelect"></select>
-            </label>
+              <div class="lecture-multi-choices hidden" id="classLectureChoices" role="group" aria-label="选择本节课讲次"></div>
+              <span class="lecture-multi-summary hidden" id="classLectureSummary" aria-live="polite"></span>
+            </div>
           </div>
 
           <div class="pdf-page-selection hidden" id="pdfPageSelectionBar">
             <div id="pdfPageSelectionText">已上传文件会显示在这里</div>
           </div>
 
-          <section class="class-schedule-panel" id="classSchedulePanel">
-            <div class="field class-date-field">
-              <span>上课日期</span>
-              <button class="date-picker-trigger" id="classDateToggleBtn" type="button" aria-expanded="false" aria-controls="classCalendarPopup">
-                <span id="classDateSelectedText">今天</span>
-                <strong>选择日期</strong>
-              </button>
-            </div>
-            <label class="field class-time-field">
-              <span>上课时段</span>
-              <select id="classTimeSlotSelect">
-                <option value="" selected>暂不填写</option>
-                <option value="8-10">8-10</option>
-                <option value="10-12">10-12</option>
-                <option value="14-16">14-16</option>
-                <option value="16-18">16-18</option>
-              </select>
-            </label>
-            <div class="class-calendar hidden" id="classCalendarPopup">
-              <div class="calendar-head">
-                <button class="calendar-nav-button" id="classCalendarPrevBtn" type="button" aria-label="上个月">‹</button>
-                <strong id="classCalendarTitle">本月</strong>
-                <button class="calendar-nav-button" id="classCalendarNextBtn" type="button" aria-label="下个月">›</button>
-              </div>
-              <div class="calendar-weekdays" aria-hidden="true">
-                <span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span>
-              </div>
-              <div class="calendar-grid" id="classCalendarGrid"></div>
-            </div>
-          </section>
 
           <div class="form-grid two">
             <label class="field">
@@ -453,7 +502,9 @@
             <div class="student-toolbar compact-toolbar">
               <h2>出门测</h2>
               <span id="exitTestCount">0 人</span>
+              <label><input id="exitTestEnabled" type="checkbox" /> 本节课有出门测</label>
             </div>
+            <div id="exitTestDetails" class="hidden">
             <div class="form-grid three">
               <label class="field file-field">
                 <span>上传出门测文件</span>
@@ -481,6 +532,7 @@
             </label>
             <div class="upload-hint">可上传整本或单独一讲，AI 会结合文件内容和成绩生成反馈。</div>
             <div id="exitTestTable" class="exit-test-table"></div>
+            </div>
           </section>
 
           <div class="student-toolbar" id="studentToolbar">
@@ -502,6 +554,8 @@
 
           <div class="panel-actions">
             <button class="primary-button" id="generateBtn" type="button" aria-describedby="generationStatus">AI 生成反馈</button>
+            <button class="secondary-button hidden" id="stopGenerationBtn" type="button">停止生成</button>
+            <button class="secondary-button hidden" id="updateChangedStudentsBtn" type="button" title="按当前录入生成，未变化的学生沿用上次反馈">仅更新修改的学生</button>
             <button class="secondary-button" id="copyAllBtn" type="button">复制全部</button>
           </div>
           <div id="generationStatus" class="generation-status hidden" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -515,6 +569,15 @@
             </div>
             <span class="result-note" id="resultNote">生成后会显示在这里</span>
           </div>
+          <div id="generationRecoveryBar" class="generation-recovery-bar hidden">
+            <div>
+              <span id="generationRecoveryLabel" class="result-note"></span>
+              <p class="generation-recovery-hint">仅恢复结果，当前录入保持不变。</p>
+            </div>
+            <button class="secondary-button compact-button" id="restoreGenerationBtn" type="button">恢复上次反馈</button>
+          </div>
+          <p id="generationSnapshotNotice" class="generation-snapshot-notice hidden" role="status"></p>
+          <p id="generationSavings" class="generation-savings hidden" role="status"></p>
           <div id="partialFeedbackNotice" class="generation-status hidden" data-state="warning" role="status"></div>
           <div class="panel-actions">
             <button class="secondary-button hidden" id="retryIncompleteBtn" type="button">仅重试未完成</button>

@@ -223,6 +223,17 @@ test('switching reports during rasterization prevents a stale PNG from being del
   await assert.rejects(pending, /报告内容已更新/)
 })
 
+test('a transient formula failure can be retried on the same preserved report after the component recovers', async () => {
+  const h = harness(), report = sheet()
+  h.window.MathJax = { async typesetPromise() { throw new Error('temporary typesetter failure') } }
+  await assert.rejects(h.context.renderImageReportBlob(report), /公式排版失败/)
+  assert.equal(h.captured.length, 0)
+  h.window.MathJax.typesetPromise = async ([node]) => { node.textContent = '已排版的公式' }
+  await h.context.renderImageReportBlob(report)
+  assert.equal(h.captured.length, 1)
+  assert.equal(h.captured[0], report)
+})
+
 test('new progress batches insert and reorder cards without detaching the previously completed student being exported', async () => {
   const h = harness(), fonts = deferred()
   const container = {

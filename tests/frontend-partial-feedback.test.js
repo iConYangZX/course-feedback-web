@@ -206,13 +206,13 @@ for (const count of [14, 20]) {
       ] })
       return response({ feedbacks: [
         ...payload.students.map((student) => feedback(Number(student.id.slice(1)))).reverse(),
-        feedback(1, '补试不能覆盖已完成')
+        feedback(2, '补试不能覆盖已完成')
       ] })
     }
     await h.context.generateFeedback()
-    assert.equal(h.state.feedbacks.length, firstCount)
+    assert.equal(h.state.feedbacks.length, firstCount - 1)
     await h.context.retryIncompleteFeedbacks()
-    assert.deepEqual(requests[1].students.map((student) => student.id), Array.from({ length: 6 }, (_, index) => `s${firstCount + index + 1}`))
+    assert.deepEqual(requests[1].students.map((student) => student.id), ['s1', ...Array.from({ length: 6 }, (_, index) => `s${firstCount + index + 1}`)])
     assert.equal(h.state.feedbacks.length, count)
     assert.equal(new Set(h.state.feedbacks.map((item) => item.studentId)).size, count)
     assert.equal(h.state.feedbacks[0].feedback, '真实生成结果1')

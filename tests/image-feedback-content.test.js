@@ -98,6 +98,39 @@ test('image feedback retains the complete generated knowledge and performance pa
   assert.doesNotMatch(html, /双曲线/)
 })
 
+test('inline bracketed concepts and twelve multiline points do not split the actual image report sections', () => {
+  const h = harness()
+  const courseContent = '研究【定义域】与【值域】，理解“【课堂表现】”只是这一句中的示例标签。'
+  const focus = Array.from({ length: 12 }, (_, index) => `${index + 1}、【定义域】先列出限制条件，再完成第 ${index + 1} 项条件核验。`).join('\n')
+  const performance = '【待巩固】合成学生能说明每一步的依据。\n继续检查【取值范围】并保留最后一段课堂表现。'
+  const feedback = `【学科】数学\n【课堂内容】${courseContent}\n【学习重点】${focus}\n【课堂表现】${performance}`
+  const sections = h.context.parseFeedbackReportSections(feedback)
+  assert.equal(sections.subject, '数学')
+  assert.equal(sections.courseContent, courseContent)
+  assert.equal(sections.studyFocus, focus)
+  assert.equal(sections.performance, performance)
+  const html = h.render({ feedback })
+  const focusHtml = html.split('<h3>【核心重点】</h3>')[1].split('</section>')[0]
+  const performanceHtml = html.split('<h3>【课堂表现】</h3>')[1].split('</section>')[0]
+  assert.match(focusHtml, /1、【定义域】/)
+  assert.match(focusHtml, /12、【定义域】.*第 12 项条件核验/)
+  assert.equal((focusHtml.match(/【定义域】/g) || []).length, 12)
+  assert.match(performanceHtml, /【待巩固】.*【取值范围】.*最后一段课堂表现/)
+  assert.doesNotMatch(performanceHtml, /研究【定义域】|条件核验|数学/)
+})
+
+test('known headings must start a line while ordinary bracketed text remains intact in unheaded feedback', () => {
+  const h = harness()
+  const text = '今天复习【定义域】，并讨论表格中“【课堂表现】”的填写方法。\n【注意事项】保留每一步限制条件。'
+  const parsed = h.context.parseFeedbackReportSections(text)
+  assert.equal(parsed.performance, text)
+  assert.equal(parsed.courseContent, '')
+  const markdown = h.context.parseFeedbackReportSections('**【课堂内容】**：函数定义域。\n### 【核心重点】\n1、保留【限制条件】。\n【学生表现】表达清晰。')
+  assert.equal(markdown.courseContent, '函数定义域。')
+  assert.equal(markdown.studyFocus, '1、保留【限制条件】。')
+  assert.equal(markdown.performance, '表达清晰。')
+})
+
 test('image report rows remain tied to returned student identities and never borrow another chapter result by position', () => {
   const h = harness()
   const received = h.context.normalizeGeneratedFeedbacksForPayload([

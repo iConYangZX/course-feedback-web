@@ -44,7 +44,7 @@ const fullBook = makePdf(Array.from({ length: 110 }, (_, index) => {
 }))
 
 function productionFunctions(names, extra = {}) {
-  const dependencies = { pdfParse, extractSelectedPdfPages, ...extra }
+  const dependencies = { ...require('../lib/courseware-evidence'), renderPdfPageImages: async () => ({ images: [] }), getPdftoppmPath: () => '', execFileAsync: async () => {}, pdfParse, extractSelectedPdfPages, ...extra }
   const source = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8')
   const declarations = [...source.matchAll(/^((?:async )?function (\w+)\([^\n]*\) \{[\s\S]*?^\})/gm)]
     .filter((match) => !Object.hasOwn(dependencies, match[2])).map((match) => match[1]).join('\n')
@@ -73,7 +73,8 @@ test('stored material read from disk reaches the real selected-page extractor wi
       materialState: { items: [{ id: 'book-1', ownerId: 'owner-1', originalName: 'stored-book.pdf', mime: 'application/pdf', filePath }] },
       getDataOwnerId: () => 'owner-1',
       readMaterialBlob: async (material) => fs.readFileSync(material.filePath),
-      ...require('../lib/compact-feedback')
+      ...require('../lib/compact-feedback'),
+      ...require('../lib/feedback-instructions')
     })
     const storedFile = await api.getStoredMaterialFile({}, 'book-1')
     const payload = { selectedPdfPages: selectedPages, feedbackFormat: 'image', feedbackScope: 'individual', students: [{ id: 's1', name: '合成学生' }] }

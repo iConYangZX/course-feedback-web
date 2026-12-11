@@ -23,6 +23,7 @@ function productionFunctions(dispatcher) {
     readAIResponseText,
     normalizeAIProviderError,
     ...compactFeedback,
+    ...require('../lib/feedback-instructions'),
     console: { error() {}, warn() {}, log() {} },
     // Only the production retry delay is accelerated. HTTP body reading and
     // recovery decisions still execute as production code.

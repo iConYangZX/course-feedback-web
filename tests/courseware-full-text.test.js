@@ -27,6 +27,8 @@ const tail = '末尾唯一知识点：三角函数的和差公式必须保留。
 const longText = `课程正文开始。${'完整知识点与例题。'.repeat(5000)}${tail}`
 function api(overrides = {}) {
   return load(extractionNames, {
+    ...require('../lib/courseware-evidence'),
+    renderPdfPageImages: async () => ({ images: [] }), getPdftoppmPath: () => '', execFileAsync: async () => {},
     AdmZip,
     extractSelectedPdfPages,
     pdfParse: async () => ({ text: longText }),
@@ -79,19 +81,26 @@ test('real DOCX and PPTX archives retain late document paragraphs and final slid
 
 test('embedded PDF text preserves its tail in feedback without altering other consumers', async () => {
   let parseCalls = 0
-  const production = api({ pdfParse: async () => { parseCalls += 1; return { text: longText } } })
+  const production = api({ pdfParse: async (buffer, options = {}) => {
+    parseCalls += 1
+    if (options.pagerender) await options.pagerender({ pageNumber: 1, getTextContent: async () => ({ items: [{ str: longText, transform: [1, 0, 0, 1, 0, 20] }] }) })
+    return { text: longText, numpages: 1 }
+  } })
   const uploaded = file('lesson.pdf', Buffer.from('synthetic-pdf-parser-input'))
   const full = await production.normalizeCoursewareUploads([uploaded], null)
   const legacy = await production.normalizeCourseware(uploaded)
-  assert.equal(full.extractedText, longText)
+  assert.equal(full.extractedText, `第1页：${longText}`)
   assert.equal(legacy.extractedText.includes(tail), false)
-  assert.equal(parseCalls, 2)
+  assert.equal(parseCalls, 3)
 })
 
-test('PDF OCR fallback receives the preservation option from the feedback path', async () => {
+test('feedback scans require exact visual pages while the legacy OCR consumer retains its old behavior', async () => {
   const optionsSeen = []
   const production = api({
-    pdfParse: async () => ({ text: '' }),
+    pdfParse: async () => ({ text: '', numpages: 8 }),
+    renderPdfPageImages: async (buffer, pages) => ({ images: pages.map((pageNumber) => ({
+      pageNumber, originalname: `page-${pageNumber}.jpg`, mimetype: 'image/jpeg', buffer: Buffer.from([255, 216, 255])
+    })) }),
     extractPdfImageText: async (buffer, options) => {
       optionsSeen.push(options)
       return { text: options.preserveFullText ? longText : longText.slice(0, 22000), pageCount: 8 }
@@ -100,9 +109,10 @@ test('PDF OCR fallback receives the preservation option from the feedback path',
   const uploaded = file('scan.pdf', Buffer.from('synthetic-scan'))
   const full = await production.normalizeCoursewareUploads([uploaded], null)
   await production.normalizeCourseware(uploaded)
-  assert.equal(full.extractedText, longText)
-  assert.equal(optionsSeen[0].preserveFullText, true)
-  assert.notEqual(optionsSeen[1].preserveFullText, true)
+  assert.equal(full.extractedText, '')
+  assert.deepEqual(full.visionImages.map((image) => image.pageNumber), [1, 2, 3, 4, 5, 6, 7, 8])
+  assert.equal(optionsSeen.length, 1, 'feedback must not silently substitute the first twelve OCR pages')
+  assert.notEqual(optionsSeen[0].preserveFullText, true)
 })
 
 test('actual image and PDF OCR aggregation keep long recognized text only when opted in', async () => {

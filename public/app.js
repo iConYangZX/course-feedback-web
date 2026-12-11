@@ -1,7 +1,78 @@
 const STORAGE_KEY = 'courseFeedback.web.classes'
 const ONE_PROFILE_STORAGE_KEY = 'courseFeedback.web.oneProfiles'
 const TEACHING_CACHE_KEY = 'courseFeedback.web.teachingData.cache'
+const GENERATION_SNAPSHOT_DB = 'courseFeedback.generationSnapshots'
+const GENERATION_SNAPSHOT_STORE = 'snapshots'
 const PDF_WORKER_URL = '/vendor/pdfjs/pdf.worker.min.js'
+const attendanceLabels = { present: '到课', absent: '缺勤', leave: '请假' }
+const attendanceDrafts = new Map()
+
+function getAttendanceDraft(classInfo = getSelectedClass()) {
+  const schedule = buildClassSchedulePayload()
+  const key = JSON.stringify([classInfo && classInfo.id, schedule.date, schedule.timeSlot])
+  if (!attendanceDrafts.has(key)) {
+    const saved = ((classInfo && classInfo.attendanceRecords) || []).find((record) => record.date === schedule.date && record.timeSlot === schedule.timeSlot)
+    attendanceDrafts.set(key, { statuses: Object.fromEntries((saved ? saved.students : []).map((student) => [student.studentId, student.status])) })
+  }
+  return attendanceDrafts.get(key)
+}
+
+function getPresentStudents(classInfo) {
+  const draft = getAttendanceDraft(classInfo)
+  return (classInfo.students || []).filter((student) => !draft.statuses[student.id] || draft.statuses[student.id] === 'present')
+}
+
+function renderAttendance() {
+  if (!els.attendanceTable || state.mode !== 'class') return
+  const classInfo = getSelectedClass()
+  if (!classInfo) {
+    els.attendanceTable.innerHTML = '<p>请先选择班级。</p>'
+    return
+  }
+  const draft = getAttendanceDraft(classInfo)
+  if (state.attendanceDraft !== draft) {
+    if (state.attendanceDraft) state.attendanceDraft.exitTest = { enabled: state.exitTest.enabled, mode: state.exitTest.mode, scores: state.exitTest.scores, totalScore: state.exitTest.totalScore }
+    Object.assign(state.exitTest, draft.exitTest || { enabled: false, mode: 'percent', scores: {}, totalScore: 100 })
+    if (els.exitTestInput) els.exitTestInput.value = ''
+    resetExitTestLectureSelection()
+    if (els.exitTestFileName) els.exitTestFileName.textContent = '未选择任何文件'
+    state.attendanceDraft = draft
+  }
+  els.attendanceTable.innerHTML = classInfo.students.map((student) => `<label class="attendance-row"><span>${escapeHtml(student.name)}</span><select data-attendance-student="${escapeHtml(student.id)}" aria-label="${escapeHtml(student.name)}签到状态">${Object.entries(attendanceLabels).map(([value, label]) => `<option value="${value}" ${(draft.statuses[student.id] || 'present') === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>`).join('')
+  if (els.attendanceStatus) els.attendanceStatus.textContent = `到课 ${getPresentStudents(classInfo).length} / ${classInfo.students.length} 人`
+}
+
+function renderAttendanceDependents() {
+  renderAttendance()
+  renderStudentTable()
+  renderExitTestTable()
+}
+
+async function applyAttendance() {
+  const classInfo = getSelectedClass()
+  if (!classInfo) return showToast('请先选择班级')
+  const schedule = buildClassSchedulePayload()
+  if (!schedule.timeSlot) return showToast('请先选择或填写上课时间段')
+  const draft = getAttendanceDraft(classInfo)
+  const record = {
+    date: schedule.date, timeSlot: schedule.timeSlot,
+    students: classInfo.students.map((student) => ({ studentId: student.id, name: student.name, status: draft.statuses[student.id] || 'present' })),
+    updatedAt: Date.now()
+  }
+  classInfo.attendanceRecords = [record, ...(classInfo.attendanceRecords || []).filter((item) => item.date !== record.date || item.timeSlot !== record.timeSlot)]
+  classInfo.updatedAt = Date.now()
+  persistClasses()
+  mergePrimaryIntoTeachingData()
+  persistTeachingCache()
+  els.applyAttendanceBtn.disabled = true
+  try {
+    const saved = await saveFeedbackDataToServer({ silent: true })
+    showToast(saved ? '签到已记录到班级信息' : '签到已保存在本机，服务连接恢复后请再次应用')
+  } finally {
+    els.applyAttendanceBtn.disabled = false
+    renderAttendance()
+  }
+}
 
 const DEFAULT_TEMPLATE = [
   '家长您好，本次课程反馈如下：',
@@ -69,6 +140,8 @@ const PAPER_SCORE_MAX_PAGE_IMAGES = 8
 const paperExamTypeOptions = ['出门测', '中段考试', '期中考试', '期末考试', '月考', '周测']
 
 const state = {
+  personalMode: false,
+  chatgpt: { connected: false, planEnabled: false, needsSignIn: true, email: '', model: '', models: [], loading: false, busy: false, error: '', notice: '', requestVersion: 0 },
   mode: 'class',
   classes: [],
   oneProfiles: [],
@@ -81,6 +154,15 @@ const state = {
   lastGeneratedPayload: null,
   partialGeneration: null,
   activeGeneration: null,
+  generationRecovery: null,
+  generationRecoveryVersion: 0,
+  generationSnapshotOwnerKey: '',
+  feedbackOwnerKey: '',
+  generationSavings: null,
+  generationOutcome: '',
+  restoredGeneration: false,
+  snapshotStorageError: '',
+  lastGenerationRequestId: '',
   debug: null,
   oneLesson: {
     performance: '表现良好',
@@ -88,12 +170,16 @@ const state = {
     keywords: ''
   },
   classSchedule: {
+    slotCategory: 'regular',
+    categorySlots: {},
     selectedDate: getLocalDateKey(new Date()),
     calendarMonth: getMonthKey(new Date()),
     timeSlot: '',
+    customTime: '',
     calendarOpen: false
   },
   exitTest: {
+    enabled: false,
     mode: 'percent',
     totalScore: 100,
     scores: {},
@@ -116,6 +202,8 @@ const state = {
     fileKey: '',
     lectures: []
   },
+  classCategoryFilter: 'regular',
+  classLectureSelection: { key: '', multiple: false, indices: [] },
   pdfSelection: {
     items: [],
     activeFileKey: '',
@@ -158,8 +246,11 @@ const els = {}
 const generationProgress = { startedAt: null, timer: null, message: '' }
 const imageReportMathReady = new WeakMap()
 const imageReportMarkup = new WeakMap()
+const classListMarkup = new WeakMap()
 const imageReportCardSources = new WeakMap()
 let mathTypesetQueue = Promise.resolve()
+const scriptLoadPromises = new Map()
+let generationSnapshotWriteQueue = Promise.resolve()
 
 function createEmptyPaperState() {
   return {
@@ -216,7 +307,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
   if (state.access.user && state.access.user.isAdmin) loadAdminUsers()
   checkServer()
-  if (!state.access.publicMode) loadAIConfig()
+  if (!state.access.publicMode) await loadAIConfig()
+  await refreshGenerationRecovery()
   resetClassForm()
   resetOneProfileForm()
   fillClassForm(getSelectedClass())
@@ -250,6 +342,16 @@ function bindElements() {
     newAccountLimitInput: document.querySelector('#newAccountLimitInput'),
     adminUserList: document.querySelector('#adminUserList'),
     configPanel: document.querySelector('#configPanel'),
+    personalBanner: document.querySelector('#personalBanner'),
+    chatgptPanel: document.querySelector('#chatgptPanel'),
+    chatgptConnectionState: document.querySelector('#chatgptConnectionState'),
+    chatgptAccount: document.querySelector('#chatgptAccount'),
+    chatgptMessage: document.querySelector('#chatgptMessage'),
+    chatgptModelSelect: document.querySelector('#chatgptModelSelect'),
+    chatgptLoginLink: document.querySelector('#chatgptLoginLink'),
+    chatgptRefreshBtn: document.querySelector('#chatgptRefreshBtn'),
+    chatgptUsageLink: document.querySelector('#chatgptUsageLink'),
+    chatgptLogoutBtn: document.querySelector('#chatgptLogoutBtn'),
     configProviderSelect: document.querySelector('#configProviderSelect'),
     configModelInput: document.querySelector('#configModelInput'),
     configBaseUrlInput: document.querySelector('#configBaseUrlInput'),
@@ -269,6 +371,7 @@ function bindElements() {
     deleteClassBtn: document.querySelector('#deleteClassBtn'),
     deleteOneProfileBtn: document.querySelector('#deleteOneProfileBtn'),
     classNameInput: document.querySelector('#classNameInput'),
+    classCategorySelect: document.querySelector('#classCategorySelect'),
     gradeSelect: document.querySelector('#gradeSelect'),
     studentListInput: document.querySelector('#studentListInput'),
     templateInput: document.querySelector('#templateInput'),
@@ -303,8 +406,18 @@ function bindElements() {
     classCalendarTitle: document.querySelector('#classCalendarTitle'),
     classCalendarGrid: document.querySelector('#classCalendarGrid'),
     classTimeSlotSelect: document.querySelector('#classTimeSlotSelect'),
+    classTimeSlotHint: document.querySelector('#classTimeSlotHint'),
+    classCustomTimeInput: document.querySelector('#classCustomTimeInput'),
+    attendanceTable: document.querySelector('#attendanceTable'),
+    attendanceStatus: document.querySelector('#attendanceStatus'),
+    applyAttendanceBtn: document.querySelector('#applyAttendanceBtn'),
+    exitTestEnabled: document.querySelector('#exitTestEnabled'),
+    exitTestDetails: document.querySelector('#exitTestDetails'),
     classLectureField: document.querySelector('#classLectureField'),
     classLectureSelect: document.querySelector('#classLectureSelect'),
+    classLectureMultiToggle: document.querySelector('#classLectureMultiToggle'),
+    classLectureChoices: document.querySelector('#classLectureChoices'),
+    classLectureSummary: document.querySelector('#classLectureSummary'),
     feedbackFormatSelect: document.querySelector('#feedbackFormatSelect'),
     feedbackScopeSelect: document.querySelector('#feedbackScopeSelect'),
     scoreDisplayField: document.querySelector('#scoreDisplayField'),
@@ -348,6 +461,13 @@ function bindElements() {
     studentTable: document.querySelector('#studentTable'),
     generationInstructionInput: document.querySelector('#generationInstructionInput'),
     generateBtn: document.querySelector('#generateBtn'),
+    stopGenerationBtn: document.querySelector('#stopGenerationBtn'),
+    updateChangedStudentsBtn: document.querySelector('#updateChangedStudentsBtn'),
+    restoreGenerationBtn: document.querySelector('#restoreGenerationBtn'),
+    generationRecoveryBar: document.querySelector('#generationRecoveryBar'),
+    generationRecoveryLabel: document.querySelector('#generationRecoveryLabel'),
+    generationSnapshotNotice: document.querySelector('#generationSnapshotNotice'),
+    generationSavings: document.querySelector('#generationSavings'),
     generationStatus: document.querySelector('#generationStatus'),
     partialFeedbackNotice: document.querySelector('#partialFeedbackNotice'),
     retryIncompleteBtn: document.querySelector('#retryIncompleteBtn'),
@@ -411,12 +531,7 @@ function bindEvents() {
   els.modeButtons.forEach((button) => {
     button.addEventListener('click', () => {
       state.mode = button.dataset.mode
-      state.feedbacks = []
-      state.lastGeneratedPayload = null
-      state.partialGeneration = null
-      state.activeGeneration = null
-      state.debug = null
-      state.pendingTeachingApplication = null
+      discardGeneratedFeedback()
       clearGenerationInstruction()
       render()
     })
@@ -440,9 +555,15 @@ function bindEvents() {
   els.saveOneProfileBtn.addEventListener('click', saveOneProfile)
   els.reloadConfigBtn.addEventListener('click', loadAIConfig)
   els.saveConfigBtn.addEventListener('click', saveAIConfig)
+  els.chatgptRefreshBtn.addEventListener('click', () => refreshChatGPTStatus())
+  els.chatgptLogoutBtn.addEventListener('click', disconnectChatGPT)
+  els.chatgptModelSelect.addEventListener('change', changeChatGPTModel)
   els.deleteClassBtn.addEventListener('click', deleteSelectedClass)
   els.deleteOneProfileBtn.addEventListener('click', deleteSelectedOneProfile)
-  els.generateBtn.addEventListener('click', generateFeedback)
+  els.generateBtn.addEventListener('click', () => generateFeedback())
+  if (els.stopGenerationBtn) els.stopGenerationBtn.addEventListener('click', stopFeedbackGeneration)
+  if (els.updateChangedStudentsBtn) els.updateChangedStudentsBtn.addEventListener('click', () => generateFeedback({ reuseUnchanged: true }))
+  if (els.restoreGenerationBtn) els.restoreGenerationBtn.addEventListener('click', restoreLastGeneration)
   if (els.retryIncompleteBtn) els.retryIncompleteBtn.addEventListener('click', retryIncompleteFeedbacks)
   els.copyAllBtn.addEventListener('click', copyAllFeedbacks)
   if (els.applyTeachingDataBtn) els.applyTeachingDataBtn.addEventListener('click', applyFeedbackToTeachingData)
@@ -454,6 +575,8 @@ function bindEvents() {
   if (els.classMaterialModeSelect) els.classMaterialModeSelect.addEventListener('change', renderClassMaterialControls)
   if (els.classTextbookInput) els.classTextbookInput.addEventListener('change', handleClassTextbookChange)
   if (els.classLectureSelect) els.classLectureSelect.addEventListener('change', handleClassLectureChange)
+  if (els.classLectureMultiToggle) els.classLectureMultiToggle.addEventListener('change', handleClassLectureMultiToggle)
+  if (els.classLectureChoices) els.classLectureChoices.addEventListener('change', handleClassLectureMultiChange)
   if (els.exitTestInput) els.exitTestInput.addEventListener('change', handleExitTestFileChange)
   if (els.exitTestLectureSelect) els.exitTestLectureSelect.addEventListener('change', () => {
     state.exitTest.selectedLectureIndex = els.exitTestLectureSelect.value
@@ -464,14 +587,26 @@ function bindEvents() {
   if (els.classCalendarGrid) els.classCalendarGrid.addEventListener('click', handleClassCalendarClick)
   if (els.classTimeSlotSelect) els.classTimeSlotSelect.addEventListener('change', () => {
     state.classSchedule.timeSlot = els.classTimeSlotSelect.value
+    renderClassSchedule()
+    renderAttendanceDependents()
+  })
+  if (els.classCustomTimeInput) els.classCustomTimeInput.addEventListener('input', () => {
+    state.classSchedule.customTime = els.classCustomTimeInput.value
+    renderAttendanceDependents()
+  })
+  if (els.attendanceTable) els.attendanceTable.addEventListener('change', (event) => {
+    const id = event.target.dataset.attendanceStudent
+    if (!id) return
+    getAttendanceDraft().statuses[id] = event.target.value
+    renderAttendanceDependents()
+  })
+  if (els.applyAttendanceBtn) els.applyAttendanceBtn.addEventListener('click', applyAttendance)
+  if (els.exitTestEnabled) els.exitTestEnabled.addEventListener('change', () => {
+    state.exitTest.enabled = els.exitTestEnabled.checked
+    renderExitTestTable()
   })
   if (els.feedbackScopeSelect) els.feedbackScopeSelect.addEventListener('change', () => {
-    state.feedbacks = []
-    state.lastGeneratedPayload = null
-    state.partialGeneration = null
-    state.activeGeneration = null
-    state.debug = null
-    state.pendingTeachingApplication = null
+    discardGeneratedFeedback()
     renderStudentTable()
     renderFeedbackModeControls()
     renderResults()
@@ -530,6 +665,17 @@ function bindEvents() {
   els.questionEditorList.addEventListener('input', updateQuestionFromEditor)
 
   els.classList.addEventListener('click', (event) => {
+    const categoryButton = event.target.closest('[data-action="filter-class-category"]')
+    if (categoryButton) {
+      state.classCategoryFilter = categoryButton.dataset.category === 'fullTime' ? 'fullTime' : 'regular'
+      renderClassList()
+      return
+    }
+    const moveButton = event.target.closest('[data-action="move-class"]')
+    if (moveButton) {
+      moveClassToCategory(moveButton.dataset.id, moveButton.dataset.category)
+      return
+    }
     const deleteButton = event.target.closest('[data-action="delete-class"]')
     if (deleteButton) {
       deleteClassById(deleteButton.dataset.id)
@@ -540,12 +686,8 @@ function bindEvents() {
     if (!selectButton) return
 
     state.selectedClassId = selectButton.dataset.id
-    state.feedbacks = []
-    state.lastGeneratedPayload = null
-    state.partialGeneration = null
-    state.activeGeneration = null
-    state.debug = null
-    state.pendingTeachingApplication = null
+    state.classCategoryFilter = getClassCategory(getSelectedClass())
+    discardGeneratedFeedback()
     clearGenerationInstruction()
     fillClassForm(getSelectedClass())
     render()
@@ -562,12 +704,7 @@ function bindEvents() {
     if (!selectButton) return
 
     state.selectedOneProfileId = selectButton.dataset.id
-    state.feedbacks = []
-    state.lastGeneratedPayload = null
-    state.partialGeneration = null
-    state.activeGeneration = null
-    state.debug = null
-    state.pendingTeachingApplication = null
+    discardGeneratedFeedback()
     clearGenerationInstruction()
     fillOneProfileForm(getSelectedOneProfile())
     resetOneLesson()
@@ -629,11 +766,13 @@ function updateAccessState(data = {}) {
   if ('publicMode' in data) state.access.publicMode = Boolean(data.publicMode)
   if ('accessRequired' in data) state.access.accessRequired = Boolean(data.accessRequired)
   if ('authenticated' in data) state.access.authenticated = Boolean(data.authenticated)
+  if (!state.access.accessRequired) state.access.authenticated = true
   if ('dailyLimit' in data && Number.isFinite(Number(data.dailyLimit))) {
     state.access.dailyLimit = Number(data.dailyLimit)
   }
   if ('usage' in data) state.access.usage = data.usage || null
   if ('user' in data) state.access.user = data.user || null
+  if ('user' in data || 'authenticated' in data) void refreshGenerationRecovery()
 }
 
 function renderAccessState() {
@@ -642,9 +781,9 @@ function renderAccessState() {
 
   els.accessGate.classList.toggle('hidden', !locked)
   els.appShell.classList.toggle('locked', locked)
-  els.configPanel.classList.toggle('hidden', state.access.publicMode)
+  els.configPanel.classList.toggle('hidden', state.access.publicMode || state.personalMode)
   els.adminEntry.classList.toggle('hidden', !isAdmin)
-  els.logoutBtn.classList.toggle('hidden', !state.access.authenticated || locked)
+  els.logoutBtn.classList.toggle('hidden', state.personalMode || !state.access.authenticated || locked)
   renderAccountStatus()
   renderUsageStatus()
 
@@ -742,6 +881,7 @@ async function loginWithAccessCode() {
     fillClassForm(getSelectedClass())
     fillOneProfileForm(getSelectedOneProfile())
     render()
+    await refreshGenerationRecovery()
     if (state.access.user && state.access.user.isAdmin) loadAdminUsers()
     checkServer()
     showToast('已进入系统')
@@ -1096,12 +1236,16 @@ function mergePrimaryIntoTeachingData() {
       name: classInfo.name,
       grade: classInfo.grade,
       template: classInfo.template,
+      classCategory: getClassCategory(classInfo),
+      attendanceRecords: classInfo.attendanceRecords || [],
       materialMode: classInfo.materialMode || 'lesson',
       textbook: classInfo.textbook || null,
       students: classInfo.students.map((student) => ({
         id: student.id,
         name: student.name,
         note: student.remark || '',
+        remark: student.remark || '',
+        keywords: student.keywords || '',
         performance: student.performance || '表现良好'
       })),
       updatedAt: classInfo.updatedAt || Date.now()
@@ -1206,12 +1350,13 @@ function renderClassTeachingDataDetail(classInfo, sessionDates) {
     <div class="result-head">
       <div>
         <div class="teaching-title">${escapeHtml(classInfo.name)} · ${escapeHtml(classInfo.grade || '')}</div>
-        <div class="teaching-meta">上课 ${sessionDates.length} 次 · ${students.length} 名学生</div>
+        <div class="teaching-meta">上课 ${getClassSessionCount(classInfo, sessionDates)} 次 · ${students.length} 名学生</div>
       </div>
     </div>
     <section class="teaching-subsection">
       <div class="teaching-title">上课次数记录</div>
       ${renderDateList(sessionDates)}
+      ${(classInfo.attendanceRecords || []).map((record) => `<p>${escapeHtml(record.date)} ${escapeHtml(record.timeSlot)}：${record.students.map((student) => `${escapeHtml(student.name)}（${attendanceLabels[student.status] || '到课'}）`).join('、')}</p>`).join('')}
     </section>
     <section class="teaching-subsection">
       <div class="teaching-title">学生单独档案</div>
@@ -1333,9 +1478,15 @@ function renderOneTeachingDataDetail(profile) {
 }
 
 function getClassSessionDates(classId) {
-  return uniqueSortedDates((state.teaching.data.feedbackHistory || [])
+  const records = (state.teaching.data.classes.find((item) => item.id === classId) || {}).attendanceRecords || []
+  return uniqueSortedDates([...records.map((item) => item.date), ...(state.teaching.data.feedbackHistory || [])
     .filter((item) => item.mode === 'class' && item.classId === classId)
-    .map(getTeachingRecordDate))
+    .map(getTeachingRecordDate)])
+}
+
+function getClassSessionCount(classInfo, sessionDates) {
+  const records = classInfo.attendanceRecords || []
+  return records.length + sessionDates.filter((date) => !records.some((record) => record.date === date)).length
 }
 
 function getStudentFeedbackRows(classId, student) {
@@ -1368,16 +1519,19 @@ function getOneFeedbackRows(profile) {
 }
 
 function getStudentAttendanceDates(classId, student) {
-  return uniqueSortedDates((state.teaching.data.feedbackHistory || [])
+  const records = (state.teaching.data.classes.find((item) => item.id === classId) || {}).attendanceRecords || []
+  const presentDates = records.filter((record) => record.students.some((item) => item.studentId === student.id && item.status === 'present')).map((item) => item.date)
+  return uniqueSortedDates([...presentDates, ...(state.teaching.data.feedbackHistory || [])
     .filter((item) => item.mode === 'class' && item.classId === classId)
     .filter((item) => !isStudentExcluded(item.attendanceExclusions, student))
+    .filter((item) => !records.some((record) => record.date === item.lessonDate && record.timeSlot === (item.timeSlot || '')))
     .filter((item) => {
       if (item.feedbackScope === 'class') return true
       return (item.feedbacks || []).some((feedback) => (
         (student.id && feedback.studentId === student.id) || feedback.name === student.name
       ))
     })
-    .map(getTeachingRecordDate))
+    .map(getTeachingRecordDate)])
 }
 
 function getOneAttendanceDates(profile) {
@@ -3036,8 +3190,7 @@ async function exportPaperReportPdf(report = null, studentId = '') {
   }
 
   try {
-    await ensureJsPdfReady()
-    if (!window.html2canvas) throw new Error('截图组件未加载，请刷新后重试')
+    await Promise.all([ensureJsPdfReady(), ensureHtml2CanvasReady()])
 
     for (const studentReport of exportStudents) {
       await downloadPaperStudentPdf(activeReport, studentReport)
@@ -3051,28 +3204,39 @@ async function exportPaperReportPdf(report = null, studentId = '') {
 async function ensureJsPdfReady() {
   if (window.jspdf && window.jspdf.jsPDF) return
   await loadScriptOnce('/vendor/jspdf/jspdf.umd.min.js')
-  if (!window.jspdf || !window.jspdf.jsPDF) throw new Error('PDF 组件加载失败，请刷新后重试')
+  if (!window.jspdf || !window.jspdf.jsPDF) throw new Error('本地 PDF 组件未能加载，报告已保留，请再次点击导出重试。')
 }
 
 function loadScriptOnce(src) {
-  return new Promise((resolve, reject) => {
-    const existing = Array.from(document.scripts).find((script) => script.src === src)
-    if (existing) {
-      existing.addEventListener('load', resolve, { once: true })
-      existing.addEventListener('error', reject, { once: true })
-      if (existing.dataset.loaded === 'true') resolve()
-      return
-    }
-
+  if (scriptLoadPromises.has(src)) return scriptLoadPromises.get(src)
+  // A static script may already have failed before app.js loaded. Do not wait
+  // for its past load/error events: make a fresh local attempt, shared by callers.
+  const loading = new Promise((resolve, reject) => {
     const script = document.createElement('script')
     script.src = src
+    script.async = true
     script.onload = () => {
       script.dataset.loaded = 'true'
       resolve()
     }
-    script.onerror = reject
+    script.onerror = () => {
+      script.remove()
+      reject(new Error('本地导出组件暂时无法读取，报告已保留，请再次点击导出或复制重试。'))
+    }
     document.head.appendChild(script)
   })
+  const pending = loading.finally(() => scriptLoadPromises.delete(src))
+  scriptLoadPromises.set(src, pending)
+  return pending
+}
+
+async function ensureHtml2CanvasReady() {
+  if (typeof window.html2canvas === 'function') return window.html2canvas
+  await loadScriptOnce('/vendor/html2canvas/html2canvas.min.js')
+  if (typeof window.html2canvas !== 'function') {
+    throw new Error('本地截图组件未能加载，报告已保留，请再次点击导出或复制重试。')
+  }
+  return window.html2canvas
 }
 
 async function downloadPaperStudentPdf(report, studentReport) {
@@ -3371,6 +3535,17 @@ function deleteStudentTeachingRecords(button, type) {
   }
 
   if (type === 'attendance') {
+    if (scope !== 'oneOnOne') {
+      const classInfo = state.classes.find((item) => item.id === classId)
+      if (classInfo) {
+        classInfo.attendanceRecords = (classInfo.attendanceRecords || []).map((record) => ({
+          ...record, students: record.students.filter((item) => !isSameTeachingStudent(item, student))
+        }))
+        persistClasses()
+        mergePrimaryIntoTeachingData()
+        attendanceDrafts.clear()
+      }
+    }
     state.teaching.data.feedbackHistory = (state.teaching.data.feedbackHistory || [])
       .map((record) => {
         if (!isTeachingRecordForTarget(record, scope, classId, profileId)) return record
@@ -3468,14 +3643,17 @@ async function restoreTeachingBackup() {
 }
 
 async function captureTeachingPanel() {
-  if (!window.html2canvas || !els.teachingPanel) {
-    showToast('截图组件未加载，请刷新后重试')
-    return
+  if (!els.teachingPanel) return
+  try {
+    const capture = await ensureHtml2CanvasReady()
+    const canvas = await capture(els.teachingPanel, { scale: 2, backgroundColor: '#ffffff' })
+    canvas.toBlob((blob) => {
+      if (blob) downloadBlob(blob, `教学数据-${Date.now()}.png`)
+      else showToast('截图导出失败，当前内容已保留，请重试。')
+    }, 'image/png')
+  } catch (error) {
+    showToast(error.message || '截图导出失败，当前内容已保留，请重试。')
   }
-  const canvas = await window.html2canvas(els.teachingPanel, { scale: 2, backgroundColor: '#ffffff' })
-  canvas.toBlob((blob) => {
-    if (blob) downloadBlob(blob, `教学数据-${Date.now()}.png`)
-  }, 'image/png')
 }
 
 async function applyFeedbackToTeachingData() {
@@ -3520,6 +3698,7 @@ function buildFeedbackHistoryEntry(payload, feedbacks, createdAt = Date.now()) {
     id: createId('history'),
     mode: payload.mode,
     classId: payload.classId || '',
+    classCategory: getClassCategory(payload),
     feedbackScope: payload.feedbackScope || 'individual',
     feedbackFormat: payload.feedbackFormat || 'text',
     showScoreRateStatisticsInImage: payload.showScoreRateStatisticsInImage !== false,
@@ -3529,6 +3708,9 @@ function buildFeedbackHistoryEntry(payload, feedbacks, createdAt = Date.now()) {
     lessonTitle: payload.lessonTitle,
     lessonDate: payload.lessonDate || getLocalDateKey(new Date(createdAt)),
     lessonDateText: payload.lessonDateText || '',
+    timeSlot: payload.timeSlot || '',
+    attendanceExclusions: payload.attendanceExclusions || [],
+    feedbackExclusions: payload.attendanceExclusions || [],
     courseNote: payload.courseNote,
     exitTest: payload.exitTest || null,
     feedbacks,
@@ -3714,6 +3896,16 @@ async function checkServer() {
     const data = await response.json()
     updateAccessState(data)
 
+    if (state.personalMode) {
+      renderChatGPTConnection()
+      renderAccessState()
+      return
+    }
+    if (data.provider === 'chatgpt') {
+      els.serverStatus.textContent = '本地服务已连接，正在检查 ChatGPT 账号…'
+      renderAccessState()
+      return
+    }
     els.serverStatus.classList.toggle('ready', data.hasApiKey)
     els.serverStatus.classList.toggle('demo', !data.hasApiKey)
     const providerName = getProviderName(data.provider)
@@ -3737,6 +3929,17 @@ async function loadAIConfig() {
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || '读取配置失败')
 
+    state.personalMode = data.personalMode === true
+    els.personalBanner.classList.toggle('hidden', !state.personalMode)
+    els.chatgptPanel.classList.toggle('hidden', !state.personalMode)
+    els.configApiKeyInput.value = ''
+    renderAccessState()
+    if (state.personalMode) {
+      document.title = '教学系统 · 个人版'
+      await refreshChatGPTStatus()
+      showChatGPTLoginResult()
+      return
+    }
     els.configProviderSelect.value = data.provider || 'custom'
     els.configModelInput.value = data.model || ''
     els.configBaseUrlInput.value = data.baseUrl || ''
@@ -3752,6 +3955,10 @@ async function loadAIConfig() {
 }
 
 async function saveAIConfig() {
+  if (state.personalMode) {
+    showToast('个人版通过 ChatGPT 登录连接，无需填写 API 密钥。')
+    return
+  }
   const payload = {
     provider: els.configProviderSelect.value,
     model: els.configModelInput.value.trim(),
@@ -3786,9 +3993,171 @@ async function saveAIConfig() {
 }
 
 function getProviderName(provider) {
+  if (provider === 'chatgpt') return 'ChatGPT'
   if (provider === 'deepseek') return 'DeepSeek'
   if (provider === 'custom') return '自定义接口'
   return 'OpenAI'
+}
+
+function isPersonalChatGPTReady() {
+  return state.chatgpt.connected && state.chatgpt.planEnabled && !state.chatgpt.needsSignIn && !state.chatgpt.loading && !state.chatgpt.busy && !state.chatgpt.error
+}
+
+function getPersonalChatGPTBlockingMessage() {
+  if (!state.personalMode || isPersonalChatGPTReady()) return ''
+  const connection = state.chatgpt
+  if (connection.loading || connection.busy) return '正在更新 ChatGPT 连接，请稍候再生成。'
+  if (connection.error) return `${connection.error} 请点击「刷新连接状态」后再生成。`
+  if (!connection.connected || connection.needsSignIn) return '请先点击「登录 ChatGPT」连接你的账号，再生成真实反馈。'
+  return '账号已登录，但尚未授权使用会员额度。请点击「重新授权 ChatGPT」；也可在「用量与使用设置」中检查账号用量。'
+}
+
+function ensurePersonalChatGPTReady() {
+  const message = getPersonalChatGPTBlockingMessage()
+  if (!message) return
+  els.chatgptPanel?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  const action = state.chatgpt.error ? els.chatgptRefreshBtn : els.chatgptLoginLink
+  action?.focus({ preventScroll: true })
+  throw new Error(message)
+}
+
+function renderChatGPTConnection() {
+  if (!state.personalMode || !els.chatgptPanel) return
+  const connection = state.chatgpt
+  const ready = isPersonalChatGPTReady()
+  const busy = connection.loading || connection.busy
+  const signedIn = connection.connected && !connection.needsSignIn
+  els.chatgptConnectionState.textContent = busy ? '正在更新' : ready ? '已连接 · 可使用' : signedIn ? '待启用使用权限' : '未连接'
+  els.chatgptConnectionState.classList.toggle('ready', ready)
+  els.chatgptConnectionState.classList.toggle('demo', !ready && !busy)
+  els.chatgptAccount.textContent = connection.email ? `ChatGPT 账号：${connection.email}` : '使用你自己的 ChatGPT 账号'
+  const message = ready
+    ? '连接已就绪。生成将使用此账号及所选模型的实际额度；已完成的反馈仍可复制或导出。'
+    : getPersonalChatGPTBlockingMessage()
+  els.chatgptMessage.textContent = [connection.notice, message].filter(Boolean).join(' ')
+  const models = connection.models
+  els.chatgptModelSelect.innerHTML = models.length
+    ? models.map((model) => `<option value="${escapeHtml(model.slug)}">${escapeHtml(model.display_name || model.slug)}</option>`).join('')
+    : '<option value="">连接后选择可用模型</option>'
+  els.chatgptModelSelect.value = connection.model
+  els.chatgptModelSelect.disabled = !ready || state.generating || !models.length
+  els.chatgptRefreshBtn.disabled = busy || state.generating
+  els.chatgptLogoutBtn.disabled = busy || state.generating
+  els.chatgptLogoutBtn.classList.toggle('hidden', !connection.connected)
+  const needsConsent = signedIn && !connection.planEnabled
+  els.chatgptLoginLink.classList.toggle('hidden', signedIn && connection.planEnabled)
+  els.chatgptLoginLink.href = needsConsent ? '/api/chatgpt/login?consent=true' : '/api/chatgpt/login'
+  els.chatgptLoginLink.textContent = needsConsent ? '重新授权 ChatGPT' : '登录 ChatGPT'
+  els.serverStatus.classList.toggle('ready', ready)
+  els.serverStatus.classList.toggle('demo', !ready)
+  els.serverStatus.textContent = ready ? `个人版 · ChatGPT / ${connection.model || '账号默认模型'}` : '个人版 · ChatGPT 尚未就绪'
+}
+
+async function refreshChatGPTStatus() {
+  if (!state.personalMode) return
+  const requestVersion = ++state.chatgpt.requestVersion
+  state.chatgpt.loading = true
+  state.chatgpt.error = ''
+  renderChatGPTConnection()
+  try {
+    const response = await fetch('/api/chatgpt/status', { cache: 'no-store' })
+    const data = await readJsonResponse(response, '读取 ChatGPT 连接失败')
+    const statusError = typeof data.error === 'string' ? data.error : (data.error && typeof data.error.message === 'string' ? data.error.message : '')
+    if (!response.ok) throw new Error(statusError || '读取 ChatGPT 连接失败')
+    if (requestVersion !== state.chatgpt.requestVersion) return
+    Object.assign(state.chatgpt, {
+      connected: data.connected === true,
+      planEnabled: data.planEnabled === true,
+      needsSignIn: data.needsSignIn === true || data.connected !== true,
+      email: typeof data.email === 'string' ? data.email : '',
+      accountId: typeof data.accountId === 'string' ? data.accountId : '',
+      model: typeof data.model === 'string' ? data.model : '',
+      models: Array.isArray(data.models) ? data.models.filter((model) => model && typeof model.slug === 'string' && model.slug) : []
+    })
+    await refreshGenerationRecovery()
+    if (statusError) state.chatgpt.notice = statusError
+    if (state.chatgpt.connected && state.chatgpt.planEnabled && !state.chatgpt.needsSignIn) {
+      if (!statusError) state.chatgpt.notice = ''
+      if (!state.chatgpt.models.length || !state.chatgpt.model) {
+        const modelsResponse = await fetch('/api/chatgpt/models', { cache: 'no-store' })
+        const modelData = await readJsonResponse(modelsResponse, '读取可用模型失败')
+        if (requestVersion !== state.chatgpt.requestVersion) return
+        if (!modelsResponse.ok || modelData.error) throw new Error(modelData.error || '读取可用模型失败')
+        const models = Array.isArray(modelData.models) ? modelData.models.filter((model) => model && typeof model.slug === 'string' && model.slug) : []
+        if (!models.length || !models.some((model) => model.slug === modelData.model)) throw new Error('ChatGPT 尚未返回可用模型')
+        state.chatgpt.models = models
+        state.chatgpt.model = modelData.model
+      }
+    }
+  } catch (error) {
+    if (requestVersion !== state.chatgpt.requestVersion) return
+    state.chatgpt.error = error.message || '读取 ChatGPT 连接失败'
+  } finally {
+    if (requestVersion === state.chatgpt.requestVersion) {
+      state.chatgpt.loading = false
+      renderChatGPTConnection()
+    }
+  }
+}
+
+function showChatGPTLoginResult() {
+  const url = new URL(window.location.href)
+  const result = url.searchParams.get('chatgpt')
+  if (!result) return
+  if (result === 'error') {
+    const message = url.searchParams.get('message') || 'ChatGPT 登录未完成，请重新登录。'
+    els.chatgptMessage.textContent = message
+    showToast(message)
+  } else if (result === 'connected') {
+    showToast(isPersonalChatGPTReady() ? 'ChatGPT 已连接，可以开始生成。' : getPersonalChatGPTBlockingMessage())
+  }
+  url.searchParams.delete('chatgpt')
+  url.searchParams.delete('message')
+  window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
+}
+
+async function changeChatGPTModel() {
+  if (!state.personalMode || state.chatgpt.busy || state.generating) return
+  const model = els.chatgptModelSelect.value
+  if (!isPersonalChatGPTReady() || !state.chatgpt.models.some((item) => item.slug === model)) {
+    renderChatGPTConnection()
+    return
+  }
+  state.chatgpt.busy = true
+  renderChatGPTConnection()
+  try {
+    const response = await fetch('/api/chatgpt/model', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model }) })
+    const data = await readJsonResponse(response, '切换模型失败')
+    if (!response.ok || data.error) throw new Error(data.error || '切换模型失败')
+    state.chatgpt.model = typeof data.model === 'string' ? data.model : model
+    showToast('模型已更新，下一次生成将使用所选模型。')
+  } catch (error) {
+    showToast(error.message || '切换模型失败')
+  } finally {
+    state.chatgpt.busy = false
+    renderChatGPTConnection()
+  }
+}
+
+async function disconnectChatGPT() {
+  if (!state.personalMode || state.chatgpt.busy || state.generating) return
+  ++state.chatgpt.requestVersion
+  state.chatgpt.loading = false
+  state.chatgpt.busy = true
+  renderChatGPTConnection()
+  try {
+    const response = await fetch('/api/chatgpt/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+    const data = await readJsonResponse(response, '断开 ChatGPT 连接失败')
+    if (!response.ok || data.error) throw new Error(data.error || '断开 ChatGPT 连接失败')
+    Object.assign(state.chatgpt, { connected: false, planEnabled: false, needsSignIn: true, email: '', model: '', models: [], error: '', notice: typeof data.warning === 'string' ? data.warning.trim() : '' })
+    await refreshGenerationRecovery()
+    showToast(['已断开 ChatGPT 连接。已填写内容仍保留，重新连接原账号后可恢复反馈。', state.chatgpt.notice].filter(Boolean).join(' '))
+  } catch (error) {
+    showToast(error.message || '断开 ChatGPT 连接失败')
+  } finally {
+    state.chatgpt.busy = false
+    renderChatGPTConnection()
+  }
 }
 
 function getAccountStorageKey(baseKey) {
@@ -3797,9 +4166,14 @@ function getAccountStorageKey(baseKey) {
 }
 
 function resetAccountWorkspaceState() {
+  attendanceDrafts.clear()
+  state.attendanceDraft = null
+  state.exitTest.enabled = false
+  if (state.activeGeneration && state.activeGeneration.controller) state.activeGeneration.controller.abort()
   clearTimeout(scheduleFeedbackDataSync.timer)
   clearTimeout(scheduleTeachingSave.timer)
   state.classes = []
+  state.classCategoryFilter = 'regular'
   state.oneProfiles = []
   state.selectedClassId = ''
   state.selectedOneProfileId = ''
@@ -3810,6 +4184,16 @@ function resetAccountWorkspaceState() {
   state.partialGeneration = null
   state.activeGeneration = null
   state.debug = null
+  state.generationRecovery = null
+  state.feedbackOwnerKey = ''
+  state.generationSnapshotOwnerKey = ''
+  state.generationSavings = null
+  state.generationOutcome = ''
+  state.restoredGeneration = false
+  state.lastGenerationRequestId = ''
+  state.snapshotStorageError = ''
+  ++state.generationRecoveryVersion
+  renderGenerationRecovery()
   state.adminUsers = []
   state.pendingTeachingApplication = null
   state.teaching.data = createEmptyTeachingData()
@@ -3819,6 +4203,8 @@ function resetAccountWorkspaceState() {
   state.teaching.selectedScoreClassId = ''
   state.teaching.selectedOneProfileId = ''
   state.exitTest.scores = {}
+  setGenerationStatus('', '')
+  if (els.generateBtn) setGenerating(false)
 }
 
 function loadClasses() {
@@ -3832,6 +4218,7 @@ function loadClasses() {
   if (!state.selectedClassId && state.classes.length) {
     state.selectedClassId = state.classes[0].id
   }
+  state.classCategoryFilter = getClassCategory(getSelectedClass())
 }
 
 function loadOneProfiles() {
@@ -3870,6 +4257,7 @@ async function loadFeedbackDataFromServer() {
     state.classes = Array.isArray(remote.classes) ? remote.classes : []
     state.oneProfiles = Array.isArray(remote.oneProfiles) ? remote.oneProfiles : []
     state.selectedClassId = state.classes[0] ? state.classes[0].id : ''
+    state.classCategoryFilter = getClassCategory(state.classes[0])
     state.selectedOneProfileId = state.oneProfiles[0] ? state.oneProfiles[0].id : ''
     state.editingClassId = state.selectedClassId
     state.editingOneProfileId = state.selectedOneProfileId
@@ -3964,23 +4352,57 @@ function renderMode() {
 }
 
 function renderClassList() {
-  if (!state.classes.length) {
-    els.classList.innerHTML = '<div class="student-empty">还没有班级，先在右侧建立一个。</div>'
-    return
-  }
-
-  els.classList.innerHTML = state.classes.map((classInfo) => `
+  const category = state.classCategoryFilter === 'fullTime' ? 'fullTime' : 'regular'
+  const categories = [['regular', '常规班'], ['fullTime', '全日制']]
+  const visibleClasses = state.classes.filter((classInfo) => getClassCategory(classInfo) === category)
+  const markup = `
+    <div class="class-category-tabs" role="group" aria-label="班级分类">
+      ${categories.map(([value, label]) => `<button class="class-category-tab ${value === category ? 'active' : ''}" data-action="filter-class-category" data-category="${value}" type="button" aria-pressed="${value === category}">${label}<span>${state.classes.filter((item) => getClassCategory(item) === value).length}</span></button>`).join('')}
+    </div>
+    <div class="class-category-items">
+    ${visibleClasses.map((classInfo) => `
     <div class="class-item ${classInfo.id === state.selectedClassId ? 'active' : ''}">
-      <button class="class-item-main" data-action="select-class" data-id="${classInfo.id}" type="button">
+      <button class="class-item-main" data-action="select-class" data-id="${escapeHtml(classInfo.id)}" type="button">
         <div class="class-item-top">
           <div class="class-item-name">${escapeHtml(classInfo.name)}</div>
           <div class="class-item-grade">${escapeHtml(classInfo.grade)}</div>
         </div>
         <div class="class-item-meta">${classInfo.students.length} 名学生</div>
       </button>
-      <button class="list-delete-button" data-action="delete-class" data-id="${classInfo.id}" type="button">删除</button>
+      <div class="class-item-actions">
+        <button class="class-move-button" data-action="move-class" data-id="${escapeHtml(classInfo.id)}" data-category="${category === 'regular' ? 'fullTime' : 'regular'}" type="button">${category === 'regular' ? '移至全日制' : '移至常规班'}</button>
+        <button class="list-delete-button" data-action="delete-class" data-id="${escapeHtml(classInfo.id)}" type="button">删除</button>
+      </div>
     </div>
-  `).join('')
+  `).join('') || `<div class="student-empty">${state.classes.length ? `暂无${category === 'fullTime' ? '全日制' : '常规班'}班级，可从另一分类移动或新建。` : '还没有班级，先在右侧建立一个。'}</div>`}
+    </div>`
+  if (classListMarkup.get(els.classList) !== markup) {
+    els.classList.innerHTML = markup
+    classListMarkup.set(els.classList, markup)
+  }
+}
+
+function getClassCategory(classInfo) {
+  return classInfo && classInfo.classCategory === 'fullTime' ? 'fullTime' : 'regular'
+}
+
+async function moveClassToCategory(classId, category) {
+  if (!['regular', 'fullTime'].includes(category)) return
+  const classInfo = state.classes.find((item) => item.id === classId)
+  if (!classInfo || getClassCategory(classInfo) === category) return
+  classInfo.classCategory = category
+  classInfo.updatedAt = Date.now()
+  if (state.selectedClassId === classId) state.classCategoryFilter = category
+  if (state.editingClassId === classId && els.classCategorySelect) els.classCategorySelect.value = category
+  // Moving changes presentation only: keep students, material, current inputs
+  // and any generated feedback. Re-exporting applies the class's current logo.
+  persistClasses({ localOnly: true })
+  renderClassList()
+  if (state.selectedClassId === classId) renderClassSchedule()
+  if (els.imageReportPanel && els.imageReportPreview) renderImageReport()
+  clearTimeout(scheduleFeedbackDataSync.timer)
+  const synced = await saveFeedbackDataToServer({ silent: true })
+  showToast(synced ? `已移至${category === 'fullTime' ? '全日制' : '常规班'}` : '分类已保存在本机，同步暂未完成，请稍后重试保存班级。')
 }
 
 function renderOneProfileList() {
@@ -4018,8 +4440,64 @@ function renderWorkspace() {
   }
 }
 
+function getClassTimeSlotGroups(category) {
+  if (category !== 'fullTime') return [{ label: '常用时段', slots: ['8-10', '10-12', '14-16', '16-18'].map((value) => [value, value]) }]
+  return [
+    { label: '连堂课程', slots: [
+      ['08:05-09:45', '第一、二节'], ['10:05-11:45', '第三、四节'],
+      ['14:00-15:40', '第五、六节'], ['15:50-17:30', '第七、八节']
+    ] },
+    { label: '上午单节', slots: [
+      ['08:05-08:50', '第一节'], ['09:00-09:45', '第二节'],
+      ['10:05-10:50', '第三节'], ['11:00-11:45', '第四节']
+    ] },
+    { label: '下午单节', slots: [
+      ['14:00-14:45', '第五节'], ['14:55-15:40', '第六节'],
+      ['15:50-16:35', '第七节'], ['16:45-17:30', '第八节']
+    ] },
+    { label: '早读与晚间', slots: [
+      ['07:30-08:00', '早读'], ['18:40-19:30', '知识过关'], ['19:40-20:30', '查漏补缺'],
+      ['20:40-21:40', '作业过关'], ['21:40-22:10', '作业过关']
+    ] },
+    { label: '日语课', slots: [['19:00-20:30', '日语课']] }
+  ]
+}
+
+function syncClassTimeSlotOptions() {
+  if (!els.classTimeSlotSelect) return
+  const category = state.mode === 'class' ? getClassCategory(getSelectedClass()) : 'regular'
+  const schedule = state.classSchedule
+  if (schedule.slotCategory !== category) {
+    schedule.categorySlots[schedule.slotCategory || 'regular'] = { timeSlot: schedule.timeSlot, customTime: schedule.customTime }
+    const saved = schedule.categorySlots[category] || {}
+    schedule.timeSlot = saved.timeSlot || ''
+    schedule.customTime = saved.customTime || ''
+    schedule.slotCategory = category
+  }
+  const select = els.classTimeSlotSelect
+  if (!select.dataset) select.dataset = {}
+  if (select.dataset.scheduleCategory !== category) {
+    select.innerHTML = [
+      '<option value="">暂不填写</option>',
+      ...getClassTimeSlotGroups(category).map((group) => `<optgroup label="${group.label}">${group.slots.map(([value, label]) => `<option value="${value}">${escapeHtml(label === value ? label : `${label} · ${value}`)}</option>`).join('')}</optgroup>`),
+      '<option value="custom">自定义时间段</option>'
+    ].join('')
+    select.dataset.scheduleCategory = category
+  }
+  select.value = schedule.timeSlot || ''
+  if (els.classTimeSlotHint) {
+    els.classTimeSlotHint.classList.toggle('hidden', category !== 'fullTime')
+    els.classTimeSlotHint.textContent = category === 'fullTime' ? '已按全日制课表预设，可选择单节、连堂、晚间或日语课。' : ''
+  }
+}
+
 function renderClassSchedule() {
+  syncClassTimeSlotOptions()
   if (!els.classSchedulePanel || !els.classCalendarGrid || !els.classCalendarTitle) return
+  const attendancePanel = document.querySelector('#attendancePanel')
+  const oneProfileSummary = document.querySelector('#oneProfileSummary')
+  if (state.mode === 'class' && attendancePanel) attendancePanel.append(els.classSchedulePanel)
+  if (state.mode === 'oneOnOne' && oneProfileSummary) oneProfileSummary.after(els.classSchedulePanel)
 
   const shouldShow = state.mode === 'class' || state.mode === 'oneOnOne'
   els.classSchedulePanel.classList.toggle('hidden', !shouldShow)
@@ -4041,6 +4519,11 @@ function renderClassSchedule() {
   }
   els.classCalendarTitle.textContent = `${monthDate.getFullYear()}年${monthDate.getMonth() + 1}月`
   if (els.classTimeSlotSelect) els.classTimeSlotSelect.value = state.classSchedule.timeSlot || ''
+  if (els.classCustomTimeInput) {
+    els.classCustomTimeInput.classList.toggle('hidden', state.classSchedule.timeSlot !== 'custom')
+    els.classCustomTimeInput.value = state.classSchedule.customTime || ''
+  }
+  renderAttendance()
   els.classCalendarGrid.innerHTML = days.map((day) => {
     const dateKey = getLocalDateKey(day.date)
     const classes = [
@@ -4057,6 +4540,7 @@ function renderClassSchedule() {
 function toggleClassCalendar() {
   state.classSchedule.calendarOpen = !state.classSchedule.calendarOpen
   renderClassSchedule()
+  renderAttendanceDependents()
 }
 
 function shiftClassCalendarMonth(delta) {
@@ -4202,6 +4686,8 @@ function renderExitTestTable() {
   const shouldShow = state.mode === 'class'
   els.exitTestPanel.classList.toggle('hidden', !shouldShow)
   if (!shouldShow) return
+  if (els.exitTestEnabled) els.exitTestEnabled.checked = state.exitTest.enabled
+  if (els.exitTestDetails) els.exitTestDetails.classList.toggle('hidden', !state.exitTest.enabled)
   renderExitTestLectureSelect()
   if (els.exitTestCount) els.exitTestCount.textContent = `${students.length} 人`
   if (els.exitTestTotalField) els.exitTestTotalField.classList.toggle('hidden', state.exitTest.mode === 'grade')
@@ -4224,10 +4710,11 @@ function renderExitTestTable() {
         ${isAbsent
           ? '<div class="exit-test-absence-value" aria-label="出门测状态">请假</div>'
           : (state.exitTest.mode === 'grade'
-          ? `<select data-exit-field="grade" aria-label="${escapeHtml(student.name)}出门测等级">
+          ? `<div class="exit-grade-field"><select data-exit-field="grade" aria-label="${escapeHtml(student.name)}出门测等级">
               <option value="">选择等级</option>
               ${['A', 'B', 'C', 'D'].map((grade) => `<option value="${grade}" ${score.grade === grade ? 'selected' : ''}>${grade}</option>`).join('')}
-            </select>`
+              <option value="custom" ${score.customGrade ? 'selected' : ''}>自定义等级</option>
+            </select>${score.customGrade ? `<input data-exit-field="gradeText" maxlength="40" value="${escapeHtml(score.grade || '')}" placeholder="例如：优秀、A+、待提高" aria-label="${escapeHtml(student.name)}自定义等级" />` : ''}</div>`
           : `<input data-exit-field="score" type="number" min="0" max="${state.exitTest.totalScore || 100}" value="${escapeHtml(score.score ?? '')}" placeholder="填写分数" aria-label="${escapeHtml(student.name)}出门测分数" />`)}
         <input data-exit-field="note" type="text" value="${escapeHtml(score.note || '')}" placeholder="可选：错因或特殊情况" />
         <button class="exit-test-leave-button ${isAbsent ? 'active' : ''}" data-exit-action="toggle-absence" type="button" aria-pressed="${isAbsent}" aria-label="${escapeHtml(student.name)}${isAbsent ? '取消请假' : '标记请假'}">${isAbsent ? '取消请假' : '请假'}</button>
@@ -4238,7 +4725,7 @@ function renderExitTestTable() {
 
 function getExitTestStudents() {
   const selectedClass = getSelectedClass()
-  return state.mode === 'class' && selectedClass ? selectedClass.students : []
+  return state.mode === 'class' && selectedClass ? getPresentStudents(selectedClass) : []
 }
 
 function handleExitTestModeChange() {
@@ -4282,25 +4769,33 @@ async function handleExitTestFileChange() {
 
   state.exitTest.fileKey = getFileKey(file)
   state.exitTest.detectingLectures = true
+  const detection = state.exitTest.lectureDetection
+  const isCurrent = () => state.exitTest.lectureDetection === detection
+    && els.exitTestInput.files[0] === file
   renderExitTestLectureSelect()
 
   try {
     const lectures = await detectPdfLecturesFromFile(file)
+    if (!isCurrent()) return
     state.exitTest.lectures = lectures.length > 1 ? lectures : []
     state.exitTest.selectedLectureIndex = state.exitTest.lectures.length > 1 ? '0' : ''
     if (state.exitTest.lectures.length > 1) {
       showToast(`出门测检测到 ${state.exitTest.lectures.length} 个讲次，请选择本节课对应讲次`)
     }
   } catch (error) {
+    if (!isCurrent()) return
     state.exitTest.lectures = []
     state.exitTest.selectedLectureIndex = ''
   } finally {
-    state.exitTest.detectingLectures = false
-    renderExitTestLectureSelect()
+    if (isCurrent()) {
+      state.exitTest.detectingLectures = false
+      renderExitTestLectureSelect()
+    }
   }
 }
 
 function resetExitTestLectureSelection() {
+  state.exitTest.lectureDetection = {}
   state.exitTest.fileKey = ''
   state.exitTest.lectures = []
   state.exitTest.selectedLectureIndex = ''
@@ -4316,6 +4811,16 @@ function handleExitTestInput(event) {
 
   const studentId = row.dataset.studentId
   if (!state.exitTest.scores[studentId]) state.exitTest.scores[studentId] = {}
+  if (field === 'grade') {
+    state.exitTest.scores[studentId].customGrade = event.target.value === 'custom'
+    state.exitTest.scores[studentId].grade = event.target.value === 'custom' ? '' : event.target.value
+    renderExitTestTable()
+    return
+  }
+  if (field === 'gradeText') {
+    state.exitTest.scores[studentId].grade = event.target.value
+    return
+  }
   state.exitTest.scores[studentId][field] = event.target.value
 }
 
@@ -4333,6 +4838,8 @@ function handleExitTestAction(event) {
 }
 
 function renderResults() {
+  renderGenerationRecovery()
+  renderGenerationSavings()
   renderPartialFeedbackState()
   const partial = getPartialGeneration()
   const active = state.generating && state.activeGeneration
@@ -4341,7 +4848,7 @@ function renderResults() {
   els.resultNote.textContent = active
     ? `已完成 ${state.feedbacks.length} / ${active.fullPayload.students.length} · 正在生成`
     : partial
-    ? `已完成 ${state.feedbacks.length} / ${partial.payload.students.length} · 未完成 ${partial.failedStudents.length} 人`
+    ? `已完成 ${state.feedbacks.length} / ${partial.payload.students.length} · ${partial.resumeRequest ? '上次生成待继续' : `未完成 ${partial.failedStudents.length} 人`}`
     : state.feedbacks.length
     ? (imageMode ? `${state.feedbacks.length} 张图片反馈报告已生成 · 下方可逐张查看和导出` : `${state.feedbacks.length} 条反馈 · 全部已展开`)
     : '生成后会显示在这里'
@@ -4388,25 +4895,26 @@ function normalizeGeneratedFeedbacksForPayload(feedbacks, payload = {}) {
   const students = Array.isArray(payload.students) ? payload.students : []
   if (!students.length) return source
 
-  const usedIndexes = new Set()
   return students.flatMap((student) => {
-    let matchIndex = source.findIndex((item, index) => (
-      !usedIndexes.has(index) && item.studentId === student.id
-    ))
-    if (matchIndex < 0 && students.filter((item) => item.name === student.name).length === 1) {
-      matchIndex = source.findIndex((item, index) => (
-        !usedIndexes.has(index) && !item.studentId && item.name === student.name
-      ))
+    if (students.filter((item) => item.id === student.id).length !== 1) return []
+    const idMatches = source.filter((item) => item.studentId === student.id)
+    let match = null
+    if (idMatches.length) {
+      if (idMatches.length !== 1) return []
+      match = idMatches[0]
+      if (String(match.name || '').trim() && String(match.name).trim() !== String(student.name || '').trim()) return []
+    } else if (students.filter((item) => item.name === student.name).length === 1) {
+      const nameMatches = source.filter((item) => !item.studentId && item.name === student.name)
+      if (nameMatches.length === 1) match = nameMatches[0]
     }
-    if (matchIndex < 0) return []
-    usedIndexes.add(matchIndex)
-    return [{ ...source[matchIndex], studentId: student.id, name: student.name }]
+    if (!match) return []
+    return [{ ...match, studentId: student.id, name: student.name }]
   })
 }
 
 function getPartialGeneration() {
   const partial = state.partialGeneration
-  return partial && partial.payload === state.lastGeneratedPayload && state.feedbacks.length
+  return partial && partial.payload === state.lastGeneratedPayload && (partial.failedStudents.length || partial.resumeRequest) && partial.formData
     ? partial
     : null
 }
@@ -4414,11 +4922,25 @@ function getPartialGeneration() {
 function renderPartialFeedbackState() {
   const partial = getPartialGeneration()
   if (!partial) state.partialGeneration = null
+  const retryLabel = state.restoredGeneration ? '仅重试上次未完成' : '仅重试未完成'
+  if (!state.generating && els.generateBtn) {
+    els.generateBtn.textContent = partial?.resumeRequest ? '继续上次生成' : partial ? `${retryLabel}（${partial.failedStudents.length} 人）` : 'AI 生成反馈'
+  }
+  if (els.stopGenerationBtn) {
+    els.stopGenerationBtn.classList.toggle('hidden', !state.generating)
+    els.stopGenerationBtn.disabled = !state.generating
+  }
+  if (els.updateChangedStudentsBtn) {
+    els.updateChangedStudentsBtn.classList.toggle('hidden', !state.feedbacks.length || state.generating || Boolean(partial?.resumeRequest))
+    els.updateChangedStudentsBtn.disabled = state.generating || Boolean(partial?.resumeRequest)
+  }
   const shouldShow = partial && !state.generating
   if (els.partialFeedbackNotice) {
     els.partialFeedbackNotice.classList.toggle('hidden', !shouldShow)
-    els.partialFeedbackNotice.textContent = partial
-      ? `已完成 ${state.feedbacks.length} / ${partial.payload.students.length}。未完成：${partial.failedStudents.map((student) => `${student.name}${student.error ? `（${student.error}）` : ''}`).join('；')}。已完成的反馈可复制或导出；原课件和录入已保留。`
+    els.partialFeedbackNotice.textContent = partial?.resumeRequest
+      ? `“${getGenerationSnapshotLabel({ payload: partial.payload })}”已保存 ${state.feedbacks.length} / ${partial.payload.students.length} 条反馈。点击“继续上次生成”连接原来的生成任务，使用上次课件和录入；当前录入保持不变。`
+      : partial
+      ? `${partial.cancelled ? '已停止生成。' : ''}已完成 ${state.feedbacks.length} / ${partial.payload.students.length}。未完成：${partial.failedStudents.map((student) => `${student.name}${student.error ? `（${student.error}）` : ''}`).join('；')}。已完成的反馈可复制或导出；${state.restoredGeneration ? `补试将使用“${getGenerationSnapshotLabel({ payload: partial.payload })}”的课件和录入，当前录入保持不变。` : '原课件和录入已保留。'}`
       : ''
   }
   if (els.retryIncompleteBtn) {
@@ -4426,7 +4948,7 @@ function renderPartialFeedbackState() {
     els.retryIncompleteBtn.disabled = state.generating || !partial
     els.retryIncompleteBtn.textContent = state.generating
       ? '正在补试未完成学生...'
-      : `仅重试未完成${partial ? `（${partial.failedStudents.length} 人）` : ''}`
+      : partial?.resumeRequest ? '继续上次生成' : `${retryLabel}${partial ? `（${partial.failedStudents.length} 人）` : ''}`
   }
 }
 
@@ -4443,6 +4965,7 @@ function renderTeachingApplyBar() {
 }
 
 function isImageFeedbackMode() {
+  if (state.restoredGeneration && state.lastGeneratedPayload) return state.lastGeneratedPayload.feedbackFormat === 'image'
   return (state.mode === 'class' || state.mode === 'oneOnOne')
     && els.feedbackFormatSelect
     && els.feedbackFormatSelect.value === 'image'
@@ -4634,6 +5157,10 @@ function prepareImageReportMath(sheet) {
     }
   })
   imageReportMathReady.set(sheet, pending)
+  pending.catch(() => {
+    // A temporary loader/typesetter failure must remain retryable on the same report.
+    if (imageReportMathReady.get(sheet) === pending) imageReportMathReady.delete(sheet)
+  })
   return pending
 }
 
@@ -4712,14 +5239,18 @@ function renderImageReportSheet(options) {
         ? 'with-exit-test exit-test-extra-dense'
         : (scoreRows.length > 8 ? 'with-exit-test exit-test-dense' : 'with-exit-test'))
   const className = reportPayload.className || ''
+  const reportClass = reportMode === 'class' && reportPayload.classId
+    ? state.classes.find((entry) => entry.id === reportPayload.classId) : null
+  const isFullTime = reportMode === 'class' && getClassCategory(reportClass || reportPayload) === 'fullTime'
+  const isRegularClass = reportMode === 'class' && !isFullTime
   const payloadStudent = (Array.isArray(reportPayload.students) ? reportPayload.students : [])
     .find((student) => item.studentId && student.id === item.studentId)
   const studentName = item.name || (payloadStudent && payloadStudent.name) || ''
 
   return `
-    <article class="report-sheet image-report-sheet ${exitTestLayoutClass}" id="${index === 0 ? 'imageReportSheet' : `imageReportSheet-${index}`}" data-image-report-sheet data-report-name="${escapeHtml(studentName || item.name || `报告${index + 1}`)}" data-has-exit-test="${hasScoreRows ? 'true' : 'false'}">
+    <article class="report-sheet image-report-sheet ${exitTestLayoutClass}${isFullTime ? ' full-time-report' : isRegularClass ? ' regular-class-report' : ''}" id="${index === 0 ? 'imageReportSheet' : `imageReportSheet-${index}`}" data-image-report-sheet data-report-name="${escapeHtml(studentName || item.name || `报告${index + 1}`)}" data-report-student-id="${escapeHtml(item.studentId || '')}" data-has-exit-test="${hasScoreRows ? 'true' : 'false'}">
       <header class="report-header">
-        <div></div>
+        <div class="report-school-brand">${isFullTime ? '<img src="/assets/cangqiong-logo.jpg" alt="苍穹艺考" class="report-school-logo" data-report-logo width="72" height="72" />' : isRegularClass ? '<div class="report-initial-mark" role="img" aria-label="初高升学"><div class="report-initial-frame"><div class="report-initial-characters" aria-hidden="true"><span>初</span><span>高</span><span>升</span><span>学</span></div></div></div>' : ''}</div>
         <h2>${subjectText ? `${escapeHtml(subjectText)}课程反馈报告` : '课程反馈报告'}</h2>
         <div class="report-brand">
           <strong>升学帮</strong>
@@ -4778,7 +5309,10 @@ function parseFeedbackReportSections(text) {
 
   if (!source) return sections
 
-  const matches = Array.from(source.matchAll(/【([^】]+)】/g))
+  // Bracketed concepts such as 【定义域】 belong to the paragraph. Only actual
+  // report headings at a line boundary may end the preceding section.
+  const sectionHeading = /^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*)?【(课堂内容|课程内容|学习重点|课程重点|核心重点|课堂表现|学生表现|科目|学科)】(?:\*\*)?[ \t]*[：:]?[ \t]*/gm
+  const matches = Array.from(source.matchAll(sectionHeading))
   if (!matches.length) {
     sections.performance = source
     return sections
@@ -4797,7 +5331,7 @@ function parseFeedbackReportSections(text) {
   })
 
   if (!sections.performance) {
-    sections.performance = normalizeReportText(source.replace(/【[^】]+】/g, '\n'))
+    sections.performance = normalizeReportText(source.replace(sectionHeading, '\n'))
   }
 
   return sections
@@ -4935,34 +5469,38 @@ function sortReportScoreRows(rows) {
   })
 }
 
+function getImageReportFileName(sheet, fallbackName = '图片反馈') {
+  const name = sanitizeFileName(sheet.dataset.reportName || fallbackName)
+  const studentId = String(sheet.dataset.reportStudentId || '')
+  return `${name}课程反馈报告${studentId ? `-${encodeURIComponent(studentId)}` : ''}.png`
+}
+
 async function downloadImageReport() {
   const sheets = Array.from(document.querySelectorAll('[data-image-report-sheet]'))
   if (!sheets.length) {
     showToast('还没有图片反馈报告')
     return
   }
-  if (!window.html2canvas) {
-    showToast('截图组件未加载，请刷新后重试')
-    return
-  }
-
   const button = els.downloadImageReportBtn
   if (button && button.disabled) return
   if (button) button.disabled = true
   const failed = []
   let exported = 0
   try {
+    await ensureHtml2CanvasReady()
     for (const [index, sheet] of sheets.entries()) {
       const name = sheet.dataset.reportName || `报告${index + 1}`
       try {
         const blob = await renderImageReportBlob(sheet)
-        downloadBlob(blob, `${sanitizeFileName(name)}课程反馈报告.png`)
+        downloadBlob(blob, getImageReportFileName(sheet, name))
         exported += 1
       } catch (error) {
         failed.push(`${name}（${error.message || '图片导出失败'}）`)
       }
     }
     if (failed.length) showToast(`已导出 ${exported} / ${sheets.length} 张。未完成：${failed.join('；')}。可单独复制或重新导出。`)
+  } catch (error) {
+    showToast(error.message || '图片导出失败，报告已保留，请重试。')
   } finally {
     if (button) button.disabled = false
   }
@@ -4980,11 +5518,6 @@ async function handleImageReportPreviewClick(event) {
 async function copyImageReport(sheet, button = null) {
   if (!sheet) {
     showToast('还没有可复制的图片反馈')
-    return
-  }
-
-  if (!window.html2canvas) {
-    showToast('截图组件未加载，请刷新后重试')
     return
   }
 
@@ -5016,7 +5549,7 @@ async function copyImageReport(sheet, button = null) {
         ])
         showToast('图片已复制')
       } catch (fallbackError) {
-        downloadBlob(blob, `${sanitizeFileName(reportName)}课程反馈报告.png`)
+        downloadBlob(blob, getImageReportFileName(sheet, reportName))
         showToast('当前浏览器不允许直接复制图片，已自动下载')
       }
     } else {
@@ -5031,10 +5564,12 @@ async function copyImageReport(sheet, button = null) {
 }
 
 async function renderImageReportBlob(sheet) {
+  const capture = await ensureHtml2CanvasReady()
+  await prepareImageReportImages(sheet)
   await prepareImageReportMath(sheet)
   if (document.fonts && document.fonts.ready) await document.fonts.ready
   if (!sheet.isConnected) throw new Error('报告内容已更新，请重新导出当前报告。')
-  const canvas = await window.html2canvas(sheet, {
+  const canvas = await capture(sheet, {
     scale: 2,
     backgroundColor: '#ffffff',
     // Keep screen-reader MathML on the page, but only paint its visible SVG once.
@@ -5046,6 +5581,30 @@ async function renderImageReportBlob(sheet) {
       blob ? resolve(blob) : reject(new Error('图片导出失败，请稍后重试'))
     }, 'image/png')
   })
+}
+
+async function prepareImageReportImages(sheet) {
+  const images = sheet && typeof sheet.querySelectorAll === 'function' ? Array.from(sheet.querySelectorAll('[data-report-logo]')) : []
+  await Promise.all(images.map(async (image) => {
+    const failed = () => new Error('报告标志加载失败，反馈已保留，请重试导出。')
+    if (image.complete) {
+      if (!image.naturalWidth) throw failed()
+      return
+    }
+    if (typeof image.decode === 'function') {
+      try { await image.decode() } catch (_) { throw failed() }
+      if (!image.naturalWidth) throw failed()
+      return
+    }
+    await new Promise((resolve, reject) => {
+      const cleanup = () => { image.removeEventListener('load', loaded); image.removeEventListener('error', errored) }
+      const loaded = () => { cleanup(); image.naturalWidth ? resolve() : reject(failed()) }
+      const errored = () => { cleanup(); reject(failed()) }
+      image.addEventListener('load', loaded, { once: true })
+      image.addEventListener('error', errored, { once: true })
+      if (image.complete) loaded()
+    })
+  }))
 }
 
 function getChineseWeekday(date) {
@@ -5436,6 +5995,7 @@ async function imageFileToJpegBlob(file) {
 }
 
 async function requestAiJson(url, options, fallbackMessage, readResponse = readJsonResponse) {
+  ensurePersonalChatGPTReady()
   try {
     const response = await fetch(url, options)
     const data = await readResponse(response, fallbackMessage)
@@ -5613,6 +6173,9 @@ function renderClassLectureSelect() {
   const selectedValue = els.classLectureSelect.dataset.selectionKey === selectionKey
     ? els.classLectureSelect.value
     : ''
+  if (state.classLectureSelection.key !== selectionKey) {
+    state.classLectureSelection = { key: selectionKey, multiple: false, indices: [] }
+  }
   els.classLectureSelect.dataset.selectionKey = selectionKey
 
   els.classLectureField.classList.toggle('hidden', !shouldShow)
@@ -5627,9 +6190,60 @@ function renderClassLectureSelect() {
       `<option value="${index}"${String(index) === selectedValue ? ' selected' : ''}>${escapeHtml(lecture.title || `第 ${index + 1} 讲`)}（第 ${lecture.startPage}-${lecture.endPage} 页）</option>`
     ))
   ].join('')
+  const multiple = state.classLectureSelection.multiple
+  els.classLectureSelect.classList.toggle('hidden', multiple)
+  if (els.classLectureMultiToggle) els.classLectureMultiToggle.checked = multiple
+  if (els.classLectureChoices) {
+    els.classLectureChoices.classList.toggle('hidden', !multiple)
+    els.classLectureChoices.innerHTML = multiple ? lectures.map((lecture, index) => `
+      <label class="lecture-multi-choice">
+        <input type="checkbox" data-class-lecture-index="${index}"${state.classLectureSelection.indices.includes(String(index)) ? ' checked' : ''} />
+        <span>${escapeHtml(getPdfLectureOptionLabel(lecture))}</span>
+      </label>`).join('') : ''
+  }
+  if (els.classLectureSummary) {
+    els.classLectureSummary.classList.toggle('hidden', !multiple)
+    const selected = getSelectedTextbookLectures(selectedClass)
+    const pages = [...new Set(selected.flatMap((lecture) => buildPageRange(lecture.startPage, lecture.endPage)))]
+    els.classLectureSummary.textContent = selected.length
+      ? `已选 ${selected.length} 个章节/讲次，共 ${pages.length} 页；将合并生成本节反馈，重复页面只读取一次。`
+      : '勾选本节课讲过的章节/讲次，可选择不相邻的讲次。'
+  }
 }
 
 function handleClassLectureChange() {
+  state.classLectureSelection.indices = []
+  invalidateTextbookLectureFeedback()
+  renderClassLectureSelect()
+}
+
+function handleClassLectureMultiToggle() {
+  const selection = state.classLectureSelection
+  selection.multiple = Boolean(els.classLectureMultiToggle.checked)
+  if (selection.multiple) {
+    selection.indices = els.classLectureSelect.value === '' ? [] : [els.classLectureSelect.value]
+  } else {
+    els.classLectureSelect.value = selection.indices[0] || ''
+    selection.indices = []
+  }
+  invalidateTextbookLectureFeedback()
+  renderClassLectureSelect()
+}
+
+function handleClassLectureMultiChange(event) {
+  const value = event.target.dataset.classLectureIndex
+  if (value === undefined || !state.classLectureSelection.multiple) return
+  const selectedClass = getSelectedClass()
+  if (!selectedClass || !selectedClass.textbook || !selectedClass.textbook.lectures[Number(value)]) return
+  const indices = new Set(state.classLectureSelection.indices)
+  if (event.target.checked) indices.add(String(Number(value)))
+  else indices.delete(String(Number(value)))
+  state.classLectureSelection.indices = [...indices].sort((left, right) => Number(left) - Number(right))
+  invalidateTextbookLectureFeedback()
+  renderClassLectureSelect()
+}
+
+function invalidateTextbookLectureFeedback() {
   discardGeneratedFeedback()
   setGenerationStatus(state.generating
     ? '讲次已切换，上一讲仍在处理中，结束后可生成当前讲次。'
@@ -5638,12 +6252,16 @@ function handleClassLectureChange() {
 }
 
 function discardGeneratedFeedback() {
+  if (state.activeGeneration) abandonFeedbackGeneration(state.activeGeneration)
   state.feedbacks = []
   state.lastGeneratedPayload = null
   state.partialGeneration = null
   state.activeGeneration = null
   state.pendingTeachingApplication = null
   state.debug = null
+  state.generationSavings = null
+  state.generationOutcome = ''
+  state.restoredGeneration = false
 }
 
 function invalidateCoursewareFeedback() {
@@ -5660,6 +6278,10 @@ async function handleClassTextbookChange() {
     ? els.classTextbookInput.files[0]
     : null
   updateFilePicker(els.classTextbookInput, els.classTextbookFileName)
+  const selection = { fileKey: '', lectures: [] }
+  state.classTextbook = selection
+  const isCurrent = () => state.classTextbook === selection
+    && els.classTextbookInput.files[0] === file
   if (!file) {
     state.classTextbook = { fileKey: '', lectures: [] }
     return
@@ -5676,11 +6298,13 @@ async function handleClassTextbookChange() {
 
   try {
     const lectures = await detectPdfLecturesFromFile(file)
+    if (!isCurrent()) return
     state.classTextbook = { fileKey: getFileKey(file), lectures }
     els.classTextbookStatus.textContent = lectures.length
       ? `已选择：${file.name}，检测到 ${lectures.length} 个讲次，保存班级后可直接选择。`
       : `已选择：${file.name}，未检测到明显讲次，保存后默认读取整本教材。`
   } catch (error) {
+    if (!isCurrent()) return
     state.classTextbook = { fileKey: getFileKey(file), lectures: [] }
     els.classTextbookStatus.textContent = `已选择：${file.name}，讲次检测失败，保存后仍可作为整本教材使用。`
   }
@@ -5886,6 +6510,7 @@ function resetClassForm() {
   state.editingClassId = ''
   state.classTextbook = { fileKey: '', lectures: [] }
   els.classNameInput.value = ''
+  if (els.classCategorySelect) els.classCategorySelect.value = state.classCategoryFilter === 'fullTime' ? 'fullTime' : 'regular'
   els.gradeSelect.value = '高一'
   els.studentListInput.value = ''
   els.templateInput.value = DEFAULT_TEMPLATE
@@ -5893,7 +6518,7 @@ function resetClassForm() {
   if (els.classTextbookInput) els.classTextbookInput.value = ''
   updateFilePicker(els.classTextbookInput, els.classTextbookFileName)
   if (els.classTextbookStatus) {
-    els.classTextbookStatus.textContent = '选择 PDF 后会自动检测第几讲；其他文档会作为整本教材保存。'
+    els.classTextbookStatus.textContent = '选择 PDF 后会自动识别章、节、讲次及实际页码；其他文档会作为整本教材保存。'
   }
   renderClassMaterialControls()
 }
@@ -5924,6 +6549,7 @@ function fillClassForm(classInfo) {
   state.editingClassId = classInfo.id
   state.classTextbook = { fileKey: '', lectures: [] }
   els.classNameInput.value = classInfo.name
+  if (els.classCategorySelect) els.classCategorySelect.value = getClassCategory(classInfo)
   els.gradeSelect.value = classInfo.grade
   els.studentListInput.value = classInfo.students.map((student) => student.name).join('\n')
   els.templateInput.value = classInfo.template || DEFAULT_TEMPLATE
@@ -5936,7 +6562,7 @@ function fillClassForm(classInfo) {
       : 0
     els.classTextbookStatus.textContent = classInfo.textbook
       ? `已保存教材：${classInfo.textbook.name || '整本教材'}${lectureCount ? `，检测到 ${lectureCount} 个讲次` : ''}`
-      : '选择 PDF 后会自动检测第几讲；其他文档会作为整本教材保存。'
+      : '选择 PDF 后会自动识别章、节、讲次及实际页码；其他文档会作为整本教材保存。'
   }
   renderClassMaterialControls()
 }
@@ -6013,7 +6639,9 @@ async function saveClass() {
 
   const classInfo = {
     id: oldClass ? oldClass.id : createId('class'),
+    attendanceRecords: oldClass ? oldClass.attendanceRecords || [] : [],
     name,
+    classCategory: els.classCategorySelect ? getClassCategory({ classCategory: els.classCategorySelect.value }) : getClassCategory(oldClass),
     grade,
     students,
     template: template || (oldClass && oldClass.template) || DEFAULT_TEMPLATE,
@@ -6029,6 +6657,7 @@ async function saveClass() {
   }
 
   state.selectedClassId = classInfo.id
+  state.classCategoryFilter = getClassCategory(classInfo)
   state.editingClassId = classInfo.id
   discardGeneratedFeedback()
   persistClasses()
@@ -6130,12 +6759,21 @@ function deleteOneProfileById(profileId) {
   showToast('学生档案已删除')
 }
 
-async function generateFeedback() {
+async function generateFeedback(options = {}) {
   if (state.generating) return
+  // Continue the saved request snapshot rather than spending again on completed students.
+  if (getPartialGeneration() && options.reuseUnchanged !== true) return retryIncompleteFeedbacks()
+  try { ensurePersonalChatGPTReady() } catch (error) { showToast(error.message); return }
   let progressContext = null
   const payload = buildGeneratePayload()
 
   if (!payload) return
+  payload.feedbackIdentityRoster = (payload.students || []).map(({ id, name }) => ({ id, name }))
+  payload.generationRequestId = createGenerationRequestId()
+  payload.supportsPartialFeedback = true
+  payload.supportsGenerationProgress = true
+  if (options.reuseUnchanged === true) payload.reuseUnchangedFeedbacks = true
+  else delete payload.reuseUnchangedFeedbacks
 
   const formData = new FormData()
 
@@ -6144,18 +6782,26 @@ async function generateFeedback() {
     ? els.exitTestInput.files[0]
     : null
 
+  // Keep the full input before async PDF preparation, including an early stop or reload.
+  payload.coursewareMeta = files.map((file, fileIndex) => {
+    const item = (state.pdfSelection.items || []).find((entry) => entry.fileKey === getFileKey(file))
+    return { fileIndex, fileName: file.name, selectedPdfPages: item ? buildCoursewareSelectedPagesFromRange(item) : [], clientPdfText: '' }
+  })
+  for (const file of files) formData.append('courseware', file)
+  if (exitTestFile && payload.exitTest) formData.append('exitTest', exitTestFile)
+  formData.set('payload', JSON.stringify(payload))
   progressContext = beginGenerationProgress(payload, payload, formData)
+  persistGenerationSnapshot(progressContext, 'preparing')
   setGenerating(true)
   setGenerationStatus('正在读取课件并准备生成，请保持页面打开。', 'busy')
 
   try {
-    payload.coursewareMeta = []
     for (let index = 0; index < files.length; index += 1) {
       const file = files[index]
       if (isPdfFile(file)) {
         els.generateBtn.textContent = `正在读取 PDF ${index + 1}/${files.length}`
         try {
-          await appendPdfPreviewData(formData, file, payload, index)
+          await appendPdfPreviewData(formData, file, payload, index, () => state.activeGeneration === progressContext)
         } catch (error) {
           if (state.activeGeneration !== progressContext) return
           const item = (state.pdfSelection.items || []).find((entry) => entry.fileKey === getFileKey(file))
@@ -6178,20 +6824,17 @@ async function generateFeedback() {
         }
       }
       if (state.activeGeneration !== progressContext) return
-      formData.append('courseware', file)
     }
     els.generateBtn.textContent = 'AI 生成中...'
     setGenerationStatus('AI 正在生成反馈，内容较多时需要稍候，请勿重复提交。', 'busy')
 
-    payload.generationRequestId = createGenerationRequestId()
-    payload.supportsPartialFeedback = true
-    payload.supportsGenerationProgress = true
-    formData.append('payload', JSON.stringify(payload))
-    if (exitTestFile && payload.exitTest) formData.append('exitTest', exitTestFile)
+    if (state.activeGeneration !== progressContext) return
+    formData.set('payload', JSON.stringify(payload))
+    persistGenerationSnapshot(progressContext, 'generating')
 
     const { response, data } = await requestFeedbackGeneration(formData,
       (progress) => applyGenerationProgress(progress, progressContext),
-      () => state.activeGeneration === progressContext)
+      () => state.activeGeneration === progressContext, progressContext)
     if (state.activeGeneration !== progressContext) return
     validateGenerationResponse(response, data)
     applyGenerationResult(data, payload, payload, formData, progressContext.feedbacks)
@@ -6205,7 +6848,7 @@ async function generateFeedback() {
     showToast(message)
   } finally {
     if (progressContext && !state.activeGeneration && !state.lastGeneratedPayload) setGenerationStatus('', '')
-    setGenerating(false)
+    if (!state.activeGeneration || state.activeGeneration === progressContext) setGenerating(false)
   }
 }
 
@@ -6243,21 +6886,24 @@ function applyGenerationResult(data, requestedPayload, fullPayload, originalForm
 
   state.feedbacks = feedbacks
   state.lastGeneratedPayload = fullPayload
+  state.generationSavings = data.savings || null
+  state.generationOutcome = data.cancelled ? 'cancelled' : (failedStudents.length ? 'partial' : 'complete')
   state.debug = data.debug || state.debug || null
   state.partialGeneration = failedStudents.length
-    ? { payload: fullPayload, formData: originalFormData, failedStudents }
+    ? { payload: fullPayload, formData: originalFormData, failedStudents, cancelled: data.cancelled === true }
     : null
   state.pendingTeachingApplication = failedStudents.length ? null : {
     id: createId('pending-teaching'), payload: fullPayload, feedbacks,
     createdAt: Date.now(), applying: false, applied: false
   }
-  if (!failedStudents.length && els.generationInstructionInput
+  if (!failedStudents.length && !state.restoredGeneration && els.generationInstructionInput
     && els.generationInstructionInput.value.trim() === String(fullPayload.generationInstruction || '').trim()) clearGenerationInstruction()
   const completionMessage = failedStudents.length
     ? `已完成 ${feedbacks.length} / ${fullPayload.students.length}，还有 ${failedStudents.length} 人未完成。可点击“仅重试未完成”，已完成反馈会保留。`
     : (data.demo ? '已生成演示反馈。' : `反馈已全部生成（${feedbacks.length} 人），可以查看、复制或导出。`)
   const message = [completionMessage, typeof data.warning === 'string' ? data.warning.trim() : ''].filter(Boolean).join(' ')
   setGenerationStatus(message, failedStudents.length ? 'warning' : 'success')
+  persistGenerationSnapshot({ ...state.activeGeneration, fullPayload, requestedPayload, formData: originalFormData, feedbacks, requestId: requestedPayload.generationRequestId, accountKey: state.feedbackOwnerKey, terminalResponseReceived: true }, state.generationOutcome)
   renderResults()
   renderImageReport(fullPayload)
   showToast(message)
@@ -6265,28 +6911,38 @@ function applyGenerationResult(data, requestedPayload, fullPayload, originalForm
 
 async function retryIncompleteFeedbacks() {
   if (state.generating) return
+  try { ensurePersonalChatGPTReady() } catch (error) { showToast(error.message); return }
   const partial = getPartialGeneration()
   if (!partial) return
   const missingIds = new Set(partial.failedStudents.map((student) => student.studentId))
-  const payload = {
+  const payload = partial.resumeRequest ? JSON.parse(JSON.stringify(partial.resumeRequest.payload)) : {
     ...partial.payload,
     students: partial.payload.students.filter((student) => missingIds.has(student.id)),
+    feedbackIdentityRoster: partial.payload.students.map(({ id, name }) => ({ id, name })),
     generationRequestId: createGenerationRequestId(),
-    supportsGenerationProgress: true
+    supportsGenerationProgress: true,
+    supportsPartialFeedback: true,
+    reuseUnchangedFeedbacks: false
   }
-  const formData = new FormData()
-  for (const [name, value] of partial.formData.entries()) {
-    if (name !== 'payload') formData.append(name, value)
-  }
-  formData.append('payload', JSON.stringify(payload))
+  const formData = partial.resumeRequest ? cloneGenerationFormData(partial.resumeRequest.formData) : cloneGenerationFormData(partial.formData)
+  if (!partial.resumeRequest) formData.set('payload', JSON.stringify(payload))
   const previousFeedbacks = state.feedbacks.slice()
+  const restoredGeneration = state.restoredGeneration
   const progressContext = beginGenerationProgress(payload, partial.payload, partial.formData, previousFeedbacks)
+  if (partial.resumeRequest) {
+    progressContext.requestStarted = true
+    progressContext.requestFormData = formData
+  }
+  state.restoredGeneration = restoredGeneration
   setGenerating(true)
-  setGenerationStatus(`正在补试 ${payload.students.length} 名未完成学生，已完成反馈保持不变。`, 'busy')
+  persistGenerationSnapshot(progressContext, 'generating')
+  setGenerationStatus(partial.resumeRequest
+    ? `正在继续“${getGenerationSnapshotLabel({ payload: partial.payload })}”的原生成任务，已完成反馈保持不变。`
+    : `正在补试${restoredGeneration ? `“${getGenerationSnapshotLabel({ payload: partial.payload })}”的` : ' '}${payload.students.length} 名未完成学生，已完成反馈保持不变。`, 'busy')
   try {
     const { response, data } = await requestFeedbackGeneration(formData,
       (progress) => applyGenerationProgress(progress, progressContext),
-      () => state.activeGeneration === progressContext)
+      () => state.activeGeneration === progressContext, progressContext)
     if (state.activeGeneration !== progressContext) return
     validateGenerationResponse(response, data)
     applyGenerationResult(data, payload, partial.payload, partial.formData, progressContext.feedbacks)
@@ -6299,26 +6955,39 @@ async function retryIncompleteFeedbacks() {
     showToast(message)
   } finally {
     if (!state.activeGeneration && !state.lastGeneratedPayload) setGenerationStatus('', '')
-    setGenerating(false)
+    if (!state.activeGeneration || state.activeGeneration === progressContext) setGenerating(false)
   }
 }
 
-async function requestFeedbackGeneration(formData, onProgress, isCurrent = () => true) {
+async function requestFeedbackGeneration(formData, onProgress, isCurrent = () => true, context = null) {
   let lastError = null
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     if (!isCurrent()) throw new Error('当前课程已切换，已停止重新连接旧请求。')
     try {
+      if (context) {
+        context.requestFormData = formData
+        // Persist the exact replay body before starting work on the server.
+        await persistGenerationSnapshot({ ...context, requestStarted: true }, 'generating')
+        if (!isCurrent()) throw new Error('已停止继续原生成任务。')
+        context.requestStarted = true
+      }
       const { response, data } = await requestAiJson('/api/generate-feedback', {
         method: 'POST',
+        credentials: 'same-origin',
+        ...(context && context.controller ? { signal: context.controller.signal } : {}),
         body: formData
-      }, '反馈生成失败', (response) => readGenerateResponse(response, onProgress))
+      }, '反馈生成失败', async (response) => {
+        const data = await readGenerateResponse(response, onProgress)
+        if (context) context.terminalResponseReceived = true
+        return data
+      })
       return { response, data }
     } catch (error) {
       lastError = error
       if (!isCurrent() || attempt > 0 || !isGenerationConnectionError(error)) throw error
       showToast('生成连接中断，正在自动重新连接…')
-      await new Promise((resolve) => setTimeout(resolve, 1200))
+      await waitForGenerationReconnect(context)
     }
   }
 
@@ -6400,9 +7069,18 @@ async function readGenerateResponse(response, onProgress) {
 function beginGenerationProgress(requestedPayload, fullPayload, originalFormData, existingFeedbacks = []) {
   const context = {
     requestedPayload, fullPayload, formData: originalFormData,
+    requestId: requestedPayload.generationRequestId, accountKey: getGenerationAccountKey(), requestStarted: false,
+    controller: typeof AbortController === 'function' ? new AbortController() : null,
     feedbacks: normalizeGeneratedFeedbacksForPayload(existingFeedbacks, fullPayload)
   }
   state.activeGeneration = context
+  state.feedbackOwnerKey = context.accountKey
+  state.lastGenerationRequestId = context.requestId
+  state.generationRecovery = null
+  ++state.generationRecoveryVersion
+  state.restoredGeneration = false
+  state.generationSavings = null
+  state.generationOutcome = ''
   state.lastGeneratedPayload = fullPayload
   state.feedbacks = context.feedbacks
   state.partialGeneration = null
@@ -6426,22 +7104,328 @@ function applyGenerationProgress(progress, context) {
   if (progress.phase === 'courseware' && summaryTotal) details.push(`课件已完成 ${summaryCompleted} / ${summaryTotal} 段`)
   details.push(`反馈已完成 ${context.feedbacks.length} / ${context.fullPayload.students.length}`)
   setGenerationStatus(details.join('；') + '。已完成的反馈可先复制。', 'busy')
+  persistGenerationSnapshot(context, 'generating')
   renderResults()
 }
 
-function preserveGenerationProgress(context, error) {
+function preserveGenerationProgress(context, error, cancelled = false) {
   if (!context || state.activeGeneration !== context) return
   state.activeGeneration = null
-  if (!context.feedbacks.length) return
+  state.generationOutcome = cancelled ? 'cancelled' : 'error'
+  const resumeRequest = !cancelled && context.requestStarted && !context.terminalResponseReceived
+    ? { payload: JSON.parse(JSON.stringify(context.requestedPayload)), formData: cloneGenerationFormData(context.requestFormData || context.formData) } : null
+  if (!context.feedbacks.length && !cancelled && !resumeRequest) {
+    persistGenerationSnapshot(context, 'error')
+    return
+  }
+  // PDF preparation may finish after a stop. Keep retry data independent of that abandoned task.
+  const fullPayload = cancelled ? JSON.parse(JSON.stringify(context.fullPayload)) : context.fullPayload
+  const formData = cancelled ? new FormData() : context.formData
+  if (cancelled) {
+    for (const [name, value] of context.formData.entries()) {
+      if (name !== 'payload') formData.append(name, value)
+    }
+    formData.set('payload', JSON.stringify(fullPayload))
+  }
   state.feedbacks = context.feedbacks
-  state.lastGeneratedPayload = context.fullPayload
+  state.lastGeneratedPayload = fullPayload
   const completedIds = new Set(context.feedbacks.map((item) => item.studentId))
-  const failedStudents = context.fullPayload.students.filter((student) => !completedIds.has(student.id))
+  const failedStudents = fullPayload.students.filter((student) => !completedIds.has(student.id))
     .map((student) => ({ studentId: student.id, name: student.name, error: getGenerationErrorMessage(error) }))
-  state.partialGeneration = failedStudents.length
-    ? { payload: context.fullPayload, formData: context.formData, failedStudents }
+  state.partialGeneration = failedStudents.length || resumeRequest
+    ? { payload: fullPayload, formData, failedStudents, cancelled, resumeRequest }
     : null
   state.pendingTeachingApplication = null
+  persistGenerationSnapshot({ ...context, fullPayload, formData }, state.generationOutcome)
+}
+
+function waitForGenerationReconnect(context) {
+  return new Promise((resolve) => {
+    const signal = context && context.controller && context.controller.signal
+    let timer
+    const finish = () => {
+      clearTimeout(timer)
+      if (signal) signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    if (signal && signal.aborted) return resolve()
+    timer = setTimeout(finish, 1200)
+    if (signal) signal.addEventListener('abort', finish, { once: true })
+  })
+}
+
+async function stopFeedbackGeneration() {
+  const context = state.activeGeneration
+  if (!state.generating || !context) return
+  if (context.controller) context.controller.abort()
+  preserveGenerationProgress(context, new Error('已停止生成'), true)
+  setGenerating(false)
+  setGenerationStatus(`已停止生成，已完成的 ${context.feedbacks.length} 条反馈已保留。`, 'cancelled')
+  if (!context.requestStarted || !context.requestId) return
+  try {
+    await cancelFeedbackRequest(context)
+  } catch (error) {
+    if (!state.generating && state.lastGeneratedPayload && state.lastGenerationRequestId === context.requestId && getGenerationAccountKey() === context.accountKey) {
+      const completedIds = new Set(state.feedbacks.map((item) => item.studentId))
+      state.partialGeneration = {
+        payload: state.lastGeneratedPayload,
+        formData: cloneGenerationFormData(context.formData),
+        failedStudents: context.fullPayload.students.filter((student) => !completedIds.has(student.id))
+          .map((student) => ({ studentId: student.id, name: student.name, error: '' })),
+        cancelled: false,
+        resumeRequest: {
+          payload: JSON.parse(JSON.stringify(context.requestedPayload)),
+          formData: cloneGenerationFormData(context.requestFormData || context.formData)
+        }
+      }
+      state.generationOutcome = 'error'
+      persistGenerationSnapshot({ ...context, terminalResponseReceived: false }, 'error')
+      renderPartialFeedbackState()
+      setGenerationStatus('已停止本页等待，已完成的反馈已保留。停止请求未确认，服务器可能仍在处理；可点击“继续上次生成”查看原任务。', 'warning')
+    }
+  }
+}
+
+async function cancelFeedbackRequest(context) {
+  if (!context.requestStarted || !context.requestId) return
+  const response = await fetch(`/api/generate-feedback/${encodeURIComponent(context.requestId)}/cancel`, {
+    method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{}'
+  })
+  const data = await readJsonResponse(response, '停止请求未送达')
+  if (!response.ok || data.cancelled !== true) throw new Error(data.error || '停止请求未送达')
+}
+
+function abandonFeedbackGeneration(context) {
+  if (context.abandoned) return
+  context.abandoned = true
+  if (context.controller) context.controller.abort()
+  if (!context.fullPayload || !context.formData) return
+  const saved = {
+    ...context,
+    fullPayload: JSON.parse(JSON.stringify(context.fullPayload)),
+    requestedPayload: JSON.parse(JSON.stringify(context.requestedPayload || context.fullPayload)),
+    formData: cloneGenerationFormData(context.formData),
+    requestFormData: cloneGenerationFormData(context.requestFormData || context.formData)
+  }
+  const isLatest = () => state.lastGenerationRequestId === context.requestId && getGenerationAccountKey() === context.accountKey
+  const offerRecovery = (snapshot) => {
+    if (!snapshot || !isLatest() || state.activeGeneration || state.lastGeneratedPayload) return
+    state.generationRecovery = snapshot
+    renderGenerationRecovery()
+  }
+  // Until the server confirms cancellation, recovery must reconnect the same task.
+  void persistGenerationSnapshot(saved, context.requestStarted ? 'error' : 'cancelled').then(offerRecovery)
+  if (!context.requestStarted || !context.requestId) return
+  void cancelFeedbackRequest(context).then(async () => {
+    if (!isLatest()) return
+    offerRecovery(await persistGenerationSnapshot(saved, 'cancelled'))
+  }).catch(() => {
+    // Keep the pending task recoverable; never replace the newly selected lesson's status.
+  })
+}
+
+function getGenerationAccountKey() {
+  if (!state.access.authenticated) return ''
+  if (state.personalMode) {
+    if (!state.chatgpt.connected || state.chatgpt.needsSignIn) return ''
+    const identity = state.chatgpt.accountId
+      ? String(state.chatgpt.accountId).trim() : String(state.chatgpt.email || '').trim().toLowerCase()
+    return identity ? `personal:${identity}` : ''
+  }
+  const accountId = state.access.user && state.access.user.id
+  return accountId ? `access:${accountId}` : ''
+}
+
+function openGenerationSnapshotDatabase() {
+  return new Promise((resolve, reject) => {
+    if (!window.indexedDB) return reject(new Error('本浏览器无法保存反馈'))
+    const request = window.indexedDB.open(GENERATION_SNAPSHOT_DB, 1)
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(GENERATION_SNAPSHOT_STORE)) {
+        request.result.createObjectStore(GENERATION_SNAPSHOT_STORE, { keyPath: 'accountKey' })
+      }
+    }
+    request.onsuccess = () => resolve(request.result)
+    request.onerror = () => reject(request.error || new Error('无法打开反馈保存空间'))
+    request.onblocked = () => reject(new Error('反馈保存空间暂不可用'))
+  })
+}
+
+async function useGenerationSnapshotStore(mode, operation) {
+  const database = await openGenerationSnapshotDatabase()
+  try {
+    return await new Promise((resolve, reject) => {
+      const transaction = database.transaction(GENERATION_SNAPSHOT_STORE, mode)
+      const request = operation(transaction.objectStore(GENERATION_SNAPSHOT_STORE))
+      transaction.oncomplete = () => resolve(request.result)
+      transaction.onerror = () => reject(transaction.error || new Error('反馈保存失败'))
+      transaction.onabort = () => reject(transaction.error || new Error('反馈保存中断'))
+    })
+  } finally {
+    database.close()
+  }
+}
+
+function showGenerationStorageFailure() {
+  state.snapshotStorageError = '本浏览器暂时无法保存反馈，刷新前请复制或导出已完成内容。'
+  renderGenerationRecovery()
+}
+
+function cloneGenerationFormData(formData) {
+  const copy = new FormData()
+  for (const [name, value] of formData.entries()) copy.append(name, value)
+  return copy
+}
+
+function serializeGenerationFormData(formData) {
+  return Array.from(formData.entries(), ([name, value]) => ({
+    name, value, ...(typeof value !== 'string' && typeof value.name === 'string' ? { fileName: value.name } : {})
+  }))
+}
+
+function restoreGenerationFormData(entries) {
+  const formData = new FormData()
+  for (const entry of entries) {
+    if (entry.fileName && typeof entry.value !== 'string') formData.append(entry.name, entry.value, entry.fileName)
+    else formData.append(entry.name, entry.value)
+  }
+  return formData
+}
+
+function persistGenerationSnapshot(context, status) {
+  const accountKey = context && context.accountKey
+  if (!accountKey || !context.fullPayload || !context.formData) return Promise.resolve()
+  // Clone the payload at the event boundary. Later edits and PDF preparation must not change a queued write.
+  const snapshot = {
+    version: 1, accountKey, savedAt: Date.now(), status,
+    requestId: context.requestId || context.fullPayload.generationRequestId || '',
+    payload: JSON.parse(JSON.stringify(context.fullPayload)),
+    requestedPayload: JSON.parse(JSON.stringify(context.requestedPayload || context.fullPayload)),
+    requestStarted: context.requestStarted === true,
+    terminalResponseReceived: context.terminalResponseReceived === true,
+    feedbacks: JSON.parse(JSON.stringify(normalizeGeneratedFeedbacksForPayload(context.feedbacks, context.fullPayload))),
+    savings: state.generationSavings ? JSON.parse(JSON.stringify(state.generationSavings)) : null,
+    entries: serializeGenerationFormData(context.formData),
+    requestEntries: serializeGenerationFormData(context.requestFormData || context.formData)
+  }
+  generationSnapshotWriteQueue = generationSnapshotWriteQueue.catch(() => {}).then(async () => {
+    try {
+      await useGenerationSnapshotStore('readwrite', (store) => store.put(snapshot))
+      if (getGenerationAccountKey() === accountKey) {
+        state.snapshotStorageError = ''
+        renderGenerationRecovery()
+      }
+      return snapshot
+    } catch {
+      if (getGenerationAccountKey() === accountKey) showGenerationStorageFailure()
+      return null
+    }
+  })
+  return generationSnapshotWriteQueue
+}
+
+async function refreshGenerationRecovery() {
+  const accountKey = getGenerationAccountKey()
+  const version = ++state.generationRecoveryVersion
+  if (state.feedbackOwnerKey && state.feedbackOwnerKey !== accountKey) {
+    if (state.activeGeneration && state.activeGeneration.controller) state.activeGeneration.controller.abort()
+    discardGeneratedFeedback()
+    state.feedbackOwnerKey = ''
+    state.restoredGeneration = false
+    state.generationSavings = null
+    state.generationOutcome = ''
+    setGenerationStatus('', '')
+    if (els.generateBtn) setGenerating(false)
+  }
+  if (state.generationSnapshotOwnerKey !== accountKey) {
+    state.generationRecovery = null
+    state.snapshotStorageError = ''
+    state.generationSnapshotOwnerKey = accountKey
+  }
+  renderGenerationRecovery()
+  if (!accountKey || state.generating) return
+  try {
+    await generationSnapshotWriteQueue
+    const snapshot = await useGenerationSnapshotStore('readonly', (store) => store.get(accountKey))
+    if (version !== state.generationRecoveryVersion || accountKey !== getGenerationAccountKey()) return
+    state.generationRecovery = snapshot && snapshot.version === 1 && snapshot.accountKey === accountKey
+      && snapshot.payload && Array.isArray(snapshot.payload.students) && Array.isArray(snapshot.entries) && Array.isArray(snapshot.feedbacks)
+      ? snapshot : null
+    renderGenerationRecovery()
+  } catch {
+    if (version === state.generationRecoveryVersion && accountKey === getGenerationAccountKey()) showGenerationStorageFailure()
+  }
+}
+
+function getGenerationSnapshotLabel(snapshot) {
+  const payload = snapshot.payload || {}
+  return [payload.lessonTitle || payload.className || '上次课程', payload.lessonDate || payload.lessonDateText
+    || (snapshot.savedAt ? new Date(snapshot.savedAt).toLocaleDateString('zh-CN') : '')].filter(Boolean).join(' · ')
+}
+
+function renderGenerationRecovery() {
+  const snapshot = state.generationRecovery
+  const available = Boolean(snapshot && snapshot.accountKey === getGenerationAccountKey() && !state.generating)
+  if (els.generationRecoveryBar) els.generationRecoveryBar.classList.toggle('hidden', !available)
+  if (els.restoreGenerationBtn) els.restoreGenerationBtn.disabled = !available
+  if (els.generationRecoveryLabel) {
+    els.generationRecoveryLabel.textContent = available
+      ? `${getGenerationSnapshotLabel(snapshot)} · 已保存 ${snapshot.feedbacks.length} / ${snapshot.payload.students.length} 条` : ''
+  }
+  if (els.generationSnapshotNotice) {
+    els.generationSnapshotNotice.textContent = state.snapshotStorageError
+    els.generationSnapshotNotice.classList.toggle('hidden', !state.snapshotStorageError)
+  }
+}
+
+function restoreLastGeneration() {
+  const snapshot = state.generationRecovery
+  if (state.generating || !snapshot || snapshot.accountKey !== getGenerationAccountKey()) return
+  const payload = JSON.parse(JSON.stringify(snapshot.payload))
+  let formData
+  let resumeRequest = null
+  try {
+    formData = restoreGenerationFormData(snapshot.entries)
+    if (snapshot.requestStarted && !snapshot.terminalResponseReceived && ['generating', 'error'].includes(snapshot.status)
+      && snapshot.requestedPayload && snapshot.requestedPayload.generationRequestId === snapshot.requestId && Array.isArray(snapshot.requestEntries)) {
+      resumeRequest = {
+        payload: JSON.parse(JSON.stringify(snapshot.requestedPayload)),
+        formData: restoreGenerationFormData(snapshot.requestEntries)
+      }
+    }
+    formData.set('payload', JSON.stringify(payload))
+  } catch {
+    showGenerationStorageFailure()
+    return
+  }
+  const feedbacks = normalizeGeneratedFeedbacksForPayload(snapshot.feedbacks, payload)
+  const completedIds = new Set(feedbacks.map((item) => item.studentId))
+  const failedStudents = payload.students.filter((student) => !completedIds.has(student.id))
+    .map((student) => ({ studentId: student.id, name: student.name, error: '' }))
+  state.feedbacks = feedbacks
+  state.lastGeneratedPayload = payload
+  state.lastGenerationRequestId = snapshot.requestId
+  state.feedbackOwnerKey = snapshot.accountKey
+  state.partialGeneration = failedStudents.length || resumeRequest
+    ? { payload, formData, failedStudents, cancelled: snapshot.status === 'cancelled', resumeRequest } : null
+  state.pendingTeachingApplication = null
+  state.generationSavings = snapshot.savings || null
+  state.generationOutcome = snapshot.status
+  state.restoredGeneration = true
+  state.generationRecovery = null
+  setGenerationStatus(`已恢复：${getGenerationSnapshotLabel(snapshot)}。当前录入保持不变。${resumeRequest ? '可点击“继续上次生成”连接原来的任务。' : failedStudents.length ? '可用上次课件和录入仅重试未完成学生。' : ''}`, failedStudents.length || resumeRequest ? 'warning' : 'success')
+  renderResults()
+}
+
+function renderGenerationSavings() {
+  if (!els.generationSavings) return
+  const savings = state.feedbacks.length ? state.generationSavings : null
+  const parts = []
+  if (savings && Number.isInteger(savings.reusedStudents) && savings.reusedStudents > 0) parts.push(`沿用 ${savings.reusedStudents} 名学生的反馈`)
+  if (savings && Number.isInteger(savings.generatedStudents) && savings.generatedStudents >= 0) parts.push(`新生成 ${savings.generatedStudents} 名学生的反馈`)
+  if (savings && Number.isInteger(savings.coursewareCacheHits) && savings.coursewareCacheHits > 0) parts.push(`沿用 ${savings.coursewareCacheHits} 段课件分析`)
+  els.generationSavings.textContent = parts.join(' · ')
+  els.generationSavings.classList.toggle('hidden', !parts.length)
 }
 
 function getGenerationErrorMessage(error) {
@@ -6484,14 +7468,15 @@ function buildGeneratePayload() {
       return null
     }
 
-    const selectedLecture = getSelectedTextbookLecture(selectedClass)
+    const selectedLectures = getSelectedTextbookLectures(selectedClass)
+    const selectedLecture = selectedLectures.length === 1 ? selectedLectures[0] : null
     const hasStoredMaterial = Boolean(selectedClass && selectedClass.materialMode === 'book' && selectedClass.textbook)
     if (!lessonTitle && !courseNote && !hasSelectedCoursewareFiles() && !hasStoredMaterial) {
       showToast('请填写课程主题、补充内容或导入课件')
       return null
     }
 
-    if (hasStoredMaterial && !selectedLecture && Array.isArray(selectedClass.textbook.lectures) && selectedClass.textbook.lectures.length) {
+    if (hasStoredMaterial && !selectedLectures.length && Array.isArray(selectedClass.textbook.lectures) && selectedClass.textbook.lectures.length) {
       showToast('请选择整本教材中的讲次')
       return null
     }
@@ -6504,10 +7489,19 @@ function buildGeneratePayload() {
     const classRemark = els.classRemarkInput ? els.classRemarkInput.value.trim() : ''
     const homework = els.homeworkInput ? els.homeworkInput.value.trim() : ''
     const schedule = buildClassSchedulePayload()
+    if (state.classSchedule.timeSlot === 'custom' && !schedule.timeSlot) {
+      showToast('请填写自定义上课时间段')
+      return null
+    }
+    const presentStudents = getPresentStudents(selectedClass)
+    if (!presentStudents.length) {
+      showToast('本节课没有到课学生，无需生成反馈')
+      return null
+    }
     const exitTest = buildExitTestPayload(selectedClass)
     if (exitTest === false) return null
-    const lectureNote = selectedLecture
-      ? `教材讲次：${selectedLecture.title || '所选讲次'}（第 ${selectedLecture.startPage}-${selectedLecture.endPage} 页）`
+    const lectureNote = selectedLectures.length
+      ? `教材讲次：${selectedLectures.map((lecture) => `${lecture.title || '所选讲次'}（第 ${lecture.startPage}-${lecture.endPage} 页）`).join('；')}`
       : ''
     const classStudents = feedbackScope === 'class'
       ? [{
@@ -6517,9 +7511,9 @@ function buildGeneratePayload() {
           remark: '',
           keywords: classRemark
         }]
-      : selectedClass.students.map((student) => ({
+      : presentStudents.map((student) => ({
           ...student,
-          exitTestScore: exitTest ? getExitTestScoreText(exitTest, student.name) : ''
+          exitTestScore: exitTest ? getExitTestScoreText(exitTest, student.name, student.id) : ''
         }))
 
     return {
@@ -6529,11 +7523,13 @@ function buildGeneratePayload() {
       showAllScoresInIndividualReports,
       showScoreRateStatisticsInImage,
       classId: selectedClass.id,
+      classCategory: getClassCategory(selectedClass),
+      attendanceExclusions: selectedClass.students.filter((student) => !presentStudents.includes(student)).map((student) => ({ studentId: student.id, name: student.name })),
       className: selectedClass.name,
       grade: selectedClass.grade,
       template: currentTemplate,
       generationInstruction,
-      lessonTitle: lessonTitle || (selectedLecture && selectedLecture.title) || '',
+      lessonTitle: lessonTitle || selectedLectures.map((lecture) => lecture.title).filter(Boolean).join('、'),
       lessonDate: schedule.date,
       lessonDateText: schedule.dateText,
       timeSlot: schedule.timeSlot,
@@ -6551,10 +7547,13 @@ function buildGeneratePayload() {
       homework,
       ...(exitTest ? { exitTest } : {}),
       materialId: hasStoredMaterial ? selectedClass.textbook.id : '',
-      selectedPdfPages: selectedLecture ? buildPageRange(selectedLecture.startPage, selectedLecture.endPage) : [],
+      selectedPdfPages: [...new Set(selectedLectures.flatMap((lecture) => buildPageRange(lecture.startPage, lecture.endPage)))].sort((left, right) => left - right),
       ...(selectedLecture ? { selectedCoursewareLecture: {
         title: selectedLecture.title || '', startPage: selectedLecture.startPage, endPage: selectedLecture.endPage
       } } : {}),
+      ...(selectedLectures.length > 1 ? { selectedCoursewareLectures: selectedLectures.map((lecture) => ({
+        title: lecture.title || '', startPage: lecture.startPage, endPage: lecture.endPage
+      })) } : {}),
       students: classStudents
     }
   }
@@ -6645,6 +7644,7 @@ function setGenerating(isGenerating) {
   els.generateBtn.setAttribute('aria-busy', String(isGenerating))
   els.generateBtn.disabled = isGenerating
   els.generateBtn.textContent = isGenerating ? 'AI 生成中...' : 'AI 生成反馈'
+  if (state.personalMode) renderChatGPTConnection()
   renderPartialFeedbackState()
   renderTeachingApplyBar()
   if (els.resultList && els.resultNote && els.copyAllBtn) renderResults()
@@ -6916,9 +7916,8 @@ async function detectCoursewareTextLectures(files) {
       nextItem.lectureDetectionDone = true
       nextItem.error = ''
 
-      if (nextItem.lectures.length > 1 && !nextItem.selectedLectureIndex && !nextItem.selectedPages.length) {
-        applyCoursewareLectureSelection(nextItem, '0')
-      }
+      // Text-document page numbers may be estimates. Keep the default as the full
+      // document; only an explicit teacher selection may request a chapter/range.
     } catch (error) {
       const nextItem = (state.pdfSelection.items || []).find((entry) => entry.fileKey === fileKey)
       if (nextItem) {
@@ -7475,7 +8474,7 @@ function getPdfReadSummary(selection) {
 }
 
 function getPdfModalMeta(selection) {
-  if (selection.loading) return '正在读取 PDF，并检测是否包含“第一讲、第二讲”等多讲结构...'
+  if (selection.loading) return '正在读取 PDF，核对目录和正文中的章节、小节及实际页码...'
   if (selection.error) return selection.error
   if (selection.lectures.length > 1) {
     return `共 ${selection.pageCount} 页，检测到 ${selection.lectures.length} 个讲次；可选择讲次，也可以手动输入开始页和结束页。`
@@ -7488,20 +8487,118 @@ function getPdfModalMeta(selection) {
 
 async function detectPdfLectures(pdf) {
   const headings = []
+  const contents = []
+  const contentsPages = new Set()
   const pageCount = pdf.numPages || 0
 
   for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
     try {
       const page = await pdf.getPage(pageNumber)
       const textContent = await page.getTextContent().catch(() => null)
-      const heading = detectLectureHeading(extractPdfPageLines(textContent), pageNumber)
-      if (heading) headings.push(heading)
+      const lines = extractPdfPageLines(textContent)
+      const entries = extractPdfContentsEntries(lines)
+      const isContents = lines.slice(0, 12).some((line) => /^(?:目\s*录|contents|table of contents)\s*$/i.test(line.trim()))
+        || entries.length > 1
+      if (isContents) {
+        contentsPages.add(pageNumber)
+        contents.push(...entries)
+      } else {
+        headings.push(...detectLectureHeadings(lines, pageNumber))
+      }
     } catch (error) {
       // A single unreadable page should not block feedback generation.
     }
   }
 
-  return buildLecturePageRanges(headings, pageCount)
+  const catalog = scopeLectureSectionKeys(contents)
+  const scopedHeadings = scopeLectureSectionKeys(headings)
+  const numericCatalog = catalog.some((entry) => entry.unit === '小节')
+  const actual = scopedHeadings.filter((heading) => {
+    const entries = catalog.filter((entry) => entry.key === heading.key)
+    if (heading.unit === '小节') {
+      if (numericCatalog && !entries.length) return false
+      if (!numericCatalog) {
+        const parts = String(heading.number).split('.')
+        const parent = parts.slice(0, -1).join('.')
+        const supportedByChapter = scopedHeadings.some((item) => item.unit === '章' && item.number === Number(parts[0]))
+        const supportedBySequence = [1, 2].every((number) => scopedHeadings.some((item) => item.unit === '小节'
+          && String(item.number) === `${parent}.${number}`))
+        if (!supportedByChapter && !supportedBySequence) return false
+      }
+    }
+    return !entries.length || entries.some((entry) => lectureTitlesMatch(entry.title, heading.title))
+  })
+  // Printed page numbers are often stale after a textbook is re-edited. Use
+  // actual body headings first; infer an offset only when multiple anchors agree.
+  const anchors = catalog.flatMap((entry) => {
+    const heading = actual.find((item) => item.key === entry.key && lectureTitlesMatch(item.title, entry.title))
+    return heading ? [{ key: entry.key, offset: heading.pageNumber - entry.printedPage }] : []
+  })
+  const offsets = new Set(anchors.map((anchor) => anchor.offset))
+  const offset = new Set(anchors.map((anchor) => anchor.key)).size >= 2 && offsets.size === 1
+    ? anchors[0].offset : null
+  let labels = null
+  try { if (typeof pdf.getPageLabels === 'function') labels = await pdf.getPageLabels() } catch (_) {}
+  const numericLabels = new Map()
+  if (Array.isArray(labels)) labels.forEach((label, index) => {
+    if (!/^\d+$/.test(String(label).trim())) return
+    const number = Number(label)
+    numericLabels.set(number, numericLabels.has(number) ? null : index + 1)
+  })
+  const labelsAgree = anchors.every((anchor) => {
+    const entry = catalog.find((item) => item.key === anchor.key)
+    const page = numericLabels.get(entry.printedPage)
+    return page === undefined || page === entry.printedPage + anchor.offset
+  })
+  for (const entry of catalog) {
+    if (actual.some((heading) => heading.key === entry.key)) continue
+    const labelledPage = labelsAgree ? numericLabels.get(entry.printedPage) : null
+    const pageNumber = labelledPage || (offset !== null ? entry.printedPage + offset : 0)
+    if (pageNumber > 0 && pageNumber <= pageCount && !contentsPages.has(pageNumber)) {
+      actual.push({ ...entry, pageNumber })
+    }
+  }
+  return buildLecturePageRanges(actual, pageCount, catalog)
+}
+
+function normalizeLectureLine(value) {
+  return String(value || '').replace(/[０-９．]/g, (character) => character.normalize('NFKC'))
+    .replace(/\s+/g, ' ').trim()
+}
+
+function extractPdfContentsEntries(pageLines) {
+  const lines = pageLines.map(normalizeLectureLine).filter(Boolean)
+  const explicitContents = lines.slice(0, 12).some((line) => /^(?:目\s*录|contents|table of contents)\s*$/i.test(line))
+  const entries = []
+  for (let index = 0; index < lines.length; index += 1) {
+    let line = lines[index]
+    // Some PDF text layers put the marker, title or trailing page on separate lines.
+    if (/^(?:第\s*[零〇一二两三四五六七八九十百\d]+\s*[讲课章节]|\d+(?:\s*\.\s*\d+)+)\s*$/.test(line)
+      && lines[index + 1]) line += ` ${lines[++index]}`
+    if (/(?:[.·•∙…‥]\s*){2,}$/.test(line) && /^\d{1,4}$/.test(lines[index + 1] || '')) line += ` ${lines[++index]}`
+    const match = line.match(/^(.*?)\s*(?:[.·•∙…‥]\s*){2,}(\d{1,4})\s*$/)
+      || (explicitContents ? line.match(/^(.*?)\s+(\d{1,4})\s*$/) : null)
+    if (!match || Number(match[2]) < 1) continue
+    const heading = matchLectureHeadingLine(match[1].trim(), 0)
+    if (heading) entries.push({ ...heading, printedPage: Number(match[2]) })
+  }
+  return entries
+}
+
+function scopeLectureSectionKeys(headings) {
+  let chapterKey = ''
+  return headings.map((heading) => {
+    if (heading.unit === '章') chapterKey = heading.key
+    return heading.unit === '节' && chapterKey ? { ...heading, key: `${chapterKey}/${heading.key}` } : heading
+  })
+}
+
+function lectureTitlesMatch(left, right) {
+  const normalize = (value) => String(value).normalize('NFKC')
+    .replace(/^第\s*([零〇一二两三四五六七八九十百\d]+)\s*([讲课章节])/, (_, number, unit) => `第${normalizeLectureNumber(number)}${unit}`)
+    .replace(/^(Lesson|Lecture)\s*0*(\d+)/i, (_, unit, number) => `${unit}${Number(number)}`)
+    .replace(/[\s:：、，,.。\-—_]/g, '').toLowerCase()
+  return normalize(left) === normalize(right)
 }
 
 function extractPdfPageLines(textContent) {
@@ -7547,29 +8644,49 @@ function extractPdfPageLines(textContent) {
 }
 
 function detectLectureHeading(pageLines, pageNumber) {
+  return detectLectureHeadings(pageLines, pageNumber)[0] || null
+}
+
+function detectLectureHeadings(pageLines, pageNumber) {
   const lines = pageLines
-    .map((line) => String(line || '').replace(/　/g, ' ').replace(/\s+/g, ' ').trim())
+    .map(normalizeLectureLine)
     .filter(Boolean)
   const topLines = lines.slice(0, 40)
   const candidates = topLines
-    .map((line) => matchLectureHeadingLine(line, pageNumber))
+    .map((line, index) => {
+      const candidate = matchLectureHeadingLine(line, pageNumber)
+      return candidate && (candidate.unit !== '小节' || index < 10) ? candidate : null
+    })
     .filter(Boolean)
 
-  if (!candidates.length) return null
+  if (!candidates.length) return []
 
   const uniqueKeys = new Set(candidates.map((candidate) => candidate.key))
-  const looksLikeContents = topLines.slice(0, 12).some((line) => /目录|contents/i.test(line))
-    || uniqueKeys.size > 1
+  const levels = new Set(candidates.map((candidate) => candidate.level))
+  const looksLikeContents = topLines.slice(0, 12).some((line) => /目\s*录|contents/i.test(line))
+    || extractPdfContentsEntries(topLines).length > 1
+    || (uniqueKeys.size > 1 && levels.size === 1)
 
-  if (looksLikeContents) return null
+  if (looksLikeContents) return []
 
-  return candidates[0]
+  return candidates
 }
 
 function matchLectureHeadingLine(line, pageNumber) {
+  line = normalizeLectureLine(line)
   if (!line || line.length > 140) return null
 
-  const chineseMatch = line.match(/第\s*([零〇一二两三四五六七八九十百\d]{1,8})\s*(讲|课)\s*[:：、，.．\-—_ ]*\s*(.{0,70})$/)
+  const sectionMatch = line.match(/^(\d{1,3}(?:\s*\.\s*\d{1,3}){1,3})\s*(?:[、:：]\s*)?([\u3400-\u9fffA-Za-z][^=<>≤≥]{1,69})$/)
+  if (sectionMatch) {
+    const marker = sectionMatch[1].replace(/\s/g, '')
+    return {
+      pageNumber, number: marker, unit: '小节', key: `section-${marker}`,
+      level: marker.split('.').length,
+      title: `${marker} ${cleanLectureHeadingTitle(sectionMatch[2])}`
+    }
+  }
+
+  const chineseMatch = line.match(/^第\s*([零〇一二两三四五六七八九十百\d]{1,8})\s*(讲|课|章|节)\s*[:：、，.．\-—_ ]*\s*(.{0,70})$/)
   if (chineseMatch) {
     return buildLectureHeading({
       pageNumber,
@@ -7614,6 +8731,7 @@ function buildLectureHeading({ pageNumber, rawNumber, unit, marker, title }) {
     pageNumber,
     number: normalizedNumber,
     unit,
+    level: unit === '节' ? 2 : 1,
     key: normalizedNumber ? `${unit}-${normalizedNumber}` : `${unit}-${marker}`,
     title: headingTitle
   }
@@ -7621,11 +8739,12 @@ function buildLectureHeading({ pageNumber, rawNumber, unit, marker, title }) {
 
 function cleanLectureHeadingTitle(value) {
   let title = String(value || '').replace(/\s+/g, ' ').trim()
-  const nextHeadingIndex = title.search(/\s第\s*[零〇一二两三四五六七八九十百\d]{1,8}\s*(讲|课)/)
+  const nextHeadingIndex = title.search(/\s第\s*[零〇一二两三四五六七八九十百\d]{1,8}\s*(讲|课|章|节)/)
   if (nextHeadingIndex > 0) title = title.slice(0, nextHeadingIndex)
 
   return title
     .replace(/\.{2,}\s*\d{1,4}\s*$/, '')
+    .replace(/…{2,}\s*\d{1,4}\s*$/, '')
     .replace(/[·•∙]{2,}\s*\d{1,4}\s*$/, '')
     .replace(/\s+(?:P\.?\s*)?\d{1,4}\s*$/i, '')
     .replace(/^[：:、，,.\-—_]+/, '')
@@ -7672,11 +8791,11 @@ function chineseNumberToNumber(value) {
   return map[text] || 0
 }
 
-function buildLecturePageRanges(headings, pageCount) {
+function buildLecturePageRanges(headings, pageCount, contents = []) {
   const lectures = []
 
   headings
-    .sort((left, right) => left.pageNumber - right.pageNumber)
+    .sort((left, right) => left.pageNumber - right.pageNumber || (left.level || 1) - (right.level || 1))
     .forEach((heading) => {
       const previous = lectures[lectures.length - 1]
       if (previous && previous.key === heading.key) return
@@ -7685,6 +8804,7 @@ function buildLecturePageRanges(headings, pageCount) {
       lectures.push({
         key: heading.key,
         title: heading.title,
+        level: heading.level || 1,
         startPage: heading.pageNumber,
         endPage: pageCount
       })
@@ -7692,10 +8812,19 @@ function buildLecturePageRanges(headings, pageCount) {
 
   if (lectures.length <= 1) return []
 
-  return lectures.map((lecture, index) => ({
-    ...lecture,
-    endPage: lectures[index + 1] ? Math.max(lecture.startPage, lectures[index + 1].startPage - 1) : pageCount
-  }))
+  return lectures.flatMap((lecture, index) => {
+    const next = lectures.slice(index + 1).find((item) => item.level <= lecture.level)
+    const catalogIndex = contents.findIndex((item) => item.key === lecture.key)
+    const catalogNext = catalogIndex < 0 ? null
+      : contents.slice(catalogIndex + 1).find((item) => item.level <= lecture.level)
+    // Never extend a known section across an unresolved next section.
+    if (catalogNext && !lectures.some((item) => item.key === catalogNext.key)) return []
+    if (next && next.startPage === lecture.startPage) return []
+    return [{
+      key: lecture.key, title: lecture.title, startPage: lecture.startPage,
+      endPage: next ? next.startPage - 1 : pageCount
+    }]
+  })
 }
 
 function getPdfLectureOptionLabel(lecture) {
@@ -7753,7 +8882,8 @@ function formatPageRanges(pages) {
   return ranges.join('、')
 }
 
-async function appendPdfPreviewData(formData, file, payload, fileIndex = 0) {
+async function appendPdfPreviewData(formData, file, payload, fileIndex = 0, isCurrent = () => true) {
+  if (!isCurrent()) return
   if (!window.pdfjsLib) {
     showToast('PDF 解析组件加载失败，将按普通 PDF 上传')
     return
@@ -7762,8 +8892,10 @@ async function appendPdfPreviewData(formData, file, payload, fileIndex = 0) {
   window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDF_WORKER_URL
 
   const arrayBuffer = await file.arrayBuffer()
+  if (!isCurrent()) return
   const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise
   try {
+    if (!isCurrent()) return
     const selectedPages = getSelectedPdfPages(file, pdf.numPages)
     const textParts = []
 
@@ -7780,15 +8912,18 @@ async function appendPdfPreviewData(formData, file, payload, fileIndex = 0) {
     }
 
     for (let index = 0; index < selectedPages.length; index += 1) {
+      if (!isCurrent()) return
       const pageNumber = selectedPages[index]
       els.generateBtn.textContent = `正在读取 PDF ${index + 1}/${selectedPages.length}`
       const page = await pdf.getPage(pageNumber)
       const textContent = await page.getTextContent().catch(() => null)
+      if (!isCurrent()) return
       if (textContent && Array.isArray(textContent.items)) {
         textParts.push(`第 ${pageNumber} 页：${textContent.items.map((item) => item.str || '').join(' ')}`)
       }
 
       const imageBlob = await renderPdfPageToImageBlob(page)
+      if (!isCurrent()) return
       if (imageBlob) {
         formData.append('pdfPageImage', imageBlob, `courseware-${fileIndex}-page-${pageNumber}.jpg`)
       }
@@ -7870,26 +9005,33 @@ function getSelectedClass() {
 }
 
 function getSelectedTextbookLecture(classInfo = getSelectedClass()) {
-  if (!classInfo || classInfo.materialMode !== 'book' || !classInfo.textbook || !Array.isArray(classInfo.textbook.lectures)) return null
+  const lectures = getSelectedTextbookLectures(classInfo)
+  return lectures.length === 1 ? lectures[0] : null
+}
+
+function getSelectedTextbookLectures(classInfo = getSelectedClass()) {
+  if (!classInfo || classInfo.materialMode !== 'book' || !classInfo.textbook || !Array.isArray(classInfo.textbook.lectures)) return []
   const select = els.classLectureSelect
-  const value = select && select.value
-  if (value === null || value === undefined || String(value).trim() === '') return null
   const selectionKey = JSON.stringify([classInfo.id, classInfo.textbook.id])
-  if (select.dataset.selectionKey !== selectionKey) return null
-  const index = Number(value)
-  if (!Number.isInteger(index) || index < 0) return null
-  const lecture = classInfo.textbook.lectures[index]
-  if (!lecture) return null
-  const startPage = Number(lecture.startPage)
-  const endPage = Number(lecture.endPage)
-  if (!Number.isInteger(startPage) || !Number.isInteger(endPage) || startPage < 1 || endPage < startPage) return null
-  return { ...lecture, startPage, endPage }
+  if (!select || select.dataset.selectionKey !== selectionKey) return []
+  const selection = state.classLectureSelection
+  const values = selection.key === selectionKey && selection.multiple ? selection.indices : [select.value]
+  return [...new Set(values)].flatMap((value) => {
+    if (value === null || value === undefined || String(value).trim() === '') return []
+    const index = Number(value)
+    if (!Number.isInteger(index) || index < 0) return []
+    const lecture = classInfo.textbook.lectures[index]
+    if (!lecture) return []
+    const startPage = Number(lecture.startPage), endPage = Number(lecture.endPage)
+    if (!Number.isInteger(startPage) || !Number.isInteger(endPage) || startPage < 1 || endPage < startPage) return []
+    return [{ ...lecture, startPage, endPage }]
+  }).sort((left, right) => left.startPage - right.startPage || right.endPage - left.endPage)
 }
 
 function buildClassSchedulePayload() {
   const date = state.classSchedule.selectedDate || getLocalDateKey(new Date())
-  const timeSlot = els.classTimeSlotSelect ? els.classTimeSlotSelect.value : state.classSchedule.timeSlot
-  state.classSchedule.timeSlot = timeSlot || ''
+  const selectedTime = els.classTimeSlotSelect ? els.classTimeSlotSelect.value : state.classSchedule.timeSlot
+  const timeSlot = selectedTime === 'custom' ? String(state.classSchedule.customTime || '').trim() : selectedTime
 
   return {
     date,
@@ -7899,20 +9041,17 @@ function buildClassSchedulePayload() {
 }
 
 function buildExitTestPayload(classInfo) {
-  const students = classInfo && Array.isArray(classInfo.students) ? classInfo.students : []
+  if (!state.exitTest.enabled) return null
+  const students = classInfo ? getPresentStudents(classInfo) : []
   const mode = state.exitTest.mode === 'grade' ? 'grade' : 'percent'
   const totalScore = Math.max(1, Number(els.exitTestTotalInput && els.exitTestTotalInput.value || state.exitTest.totalScore || 100))
   const file = els.exitTestInput && els.exitTestInput.files ? els.exitTestInput.files[0] : null
   const selectedLecture = getSelectedExitTestLecture()
-  const hasAnyScoreInput = students.some((student) => {
-    const saved = state.exitTest.scores[student.id] || {}
-    return Boolean(saved.absent) || (mode === 'grade'
-      ? Boolean(String(saved.grade || '').trim() || String(saved.note || '').trim())
-      : Boolean(String(saved.score ?? '').trim() || String(saved.note || '').trim()))
-  })
-  const hasExitTestData = Boolean(file || hasAnyScoreInput)
 
-  if (!hasExitTestData) return null
+  if (file && state.exitTest.detectingLectures) {
+    showToast('正在识别出门测讲次，请识别完成并选择讲次后再生成')
+    return false
+  }
 
   if (file && state.exitTest.lectures.length > 1 && !selectedLecture) {
     showToast('请选择出门测文件中的讲次')
@@ -7963,8 +9102,10 @@ function buildExitTestPayload(classInfo) {
 
 function getSelectedExitTestLecture() {
   if (!state.exitTest.lectures.length) return null
-  const index = Number(state.exitTest.selectedLectureIndex)
-  if (!Number.isInteger(index)) return null
+  const value = String(state.exitTest.selectedLectureIndex ?? '').trim()
+  if (!value) return null
+  const index = Number(value)
+  if (!Number.isInteger(index) || index < 0) return null
   return state.exitTest.lectures[index] || null
 }
 
@@ -7985,10 +9126,12 @@ function compareExitTestRows(left, right, mode) {
   return Number(right.score || 0) - Number(left.score || 0)
 }
 
-function getExitTestScoreText(exitTest, studentName) {
-  const row = exitTest && Array.isArray(exitTest.students)
-    ? exitTest.students.find((item) => item.name === studentName)
-    : null
+function getExitTestScoreText(exitTest, studentName, studentId = '') {
+  const rows = exitTest && Array.isArray(exitTest.students) ? exitTest.students : []
+  const matches = studentId
+    ? rows.filter((item) => item.id === studentId)
+    : rows.filter((item) => item.name === studentName)
+  const row = matches.length === 1 ? matches[0] : null
   if (!row) return ''
   if (row.absent) return '请假'
   if (exitTest.mode === 'grade') return `${row.grade} 等`
@@ -8030,7 +9173,7 @@ function getWorkingStudents() {
   }
 
   const selectedClass = getSelectedClass()
-  return selectedClass ? selectedClass.students : []
+  return selectedClass ? getPresentStudents(selectedClass) : []
 }
 
 function updateWorkingStudentField(index, field, value) {

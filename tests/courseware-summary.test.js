@@ -357,6 +357,85 @@ test('exhausted HTTP retries never restart summary recovery or compatibility fal
   }
 })
 
+test('explicit terminal errors bypass every summary recovery path and retain their diagnostic metadata', async () => {
+  for (const code of ['AI_INVALID_OUTPUT', 'AI_RESPONSE_INTERRUPTED', 'AI_OUTPUT_TRUNCATED', 'AI_PROVIDER_BUSY']) {
+    for (const stop of [{ nonRetryable: true }, { retryable: false }, { terminal: true }]) {
+      let calls = 0
+      const progress = []
+      const original = Object.assign(aiError(code, '服务已结束本次请求，已停止自动重试。'), {
+        ...stop, status: 200, httpStatus: 200, requestId: 'req_summary_terminal',
+        providerCode: 'empty_output', param: 'output', transient: false,
+        diagnostics: { eventCounts: { 'response.completed': 1 }, outputTypes: [] },
+        streamFallbackRecommended: true
+      })
+      await assert.rejects(createCoursewareSummary(paper(6), async () => {
+        calls += 1
+        throw original
+      }, { onProgress: (snapshot) => progress.push(snapshot) }), (error) => {
+        assert.equal(calls, 1, `${code} with ${Object.keys(stop)[0]} must not replay or subdivide`)
+        for (const key of Object.keys(original)) assert.deepEqual(error[key], original[key], `preserve ${key}`)
+        assert.equal(error.cause, original)
+        assert.match(error.message, /第 1\/1 段分析失败：服务已结束本次请求/)
+        return true
+      })
+      assert.ok(progress.every((snapshot) => !snapshot.message.includes('自动恢复')))
+    }
+  }
+})
+
+test('cancellation is preserved and never mistaken for recoverable invalid output', async () => {
+  const cancelled = Object.assign(aiError('AI_INVALID_OUTPUT', '生成已取消'), { name: 'AbortError' })
+  let calls = 0
+  await assert.rejects(createCoursewareSummary(paper(6), async () => {
+    calls += 1
+    throw cancelled
+  }), (error) => error.name === 'AbortError' && error.cause === cancelled)
+  assert.equal(calls, 1)
+})
+
+test('a terminal empty first chunk stops queued chunks and other workers do not retry after it fails', async () => {
+  const attempts = []
+  let releaseSecond
+  const secondPending = new Promise((resolve) => { releaseSecond = resolve })
+  const original = Object.assign(aiError('CHATGPT_EMPTY_OUTPUT', 'ChatGPT 已结束本次请求，但没有返回可用正文。'), {
+    nonRetryable: true, retryable: false, httpRetryExhausted: true,
+    requestId: 'req_empty_first', diagnostics: { eventCounts: { 'response.completed': 1 } }
+  })
+  const run = createCoursewareSummary(paper(18), async (chunk) => {
+    attempts.push(chunk.index)
+    if (chunk.index === 1) throw original
+    await secondPending
+    throw aiError('AI_INVALID_OUTPUT', 'AI 返回内容为空')
+  })
+  const checked = assert.rejects(run, (error) => {
+    assert.match(error.message, /第 1\/3 段分析失败/)
+    assert.equal(error.code, 'CHATGPT_EMPTY_OUTPUT')
+    assert.equal(error.nonRetryable, true)
+    assert.equal(error.requestId, original.requestId)
+    assert.deepEqual(error.diagnostics, original.diagnostics)
+    return true
+  })
+  await new Promise(setImmediate)
+  releaseSecond()
+  await checked
+  assert.deepEqual(attempts, [1, 2], 'only the two already-started chunks may reach the provider')
+})
+
+test('unclassified empty text retries once with identical evidence then fails without inventing a summary', async () => {
+  const original = paper(6)
+  const attempts = []
+  const progress = []
+  await assert.rejects(createCoursewareSummary(original, async (chunk) => {
+    attempts.push(chunk)
+    return ' \n '
+  }, { onProgress: (snapshot) => progress.push(snapshot) }), (error) => error.code === 'AI_INVALID_OUTPUT')
+  assert.equal(attempts.length, 2)
+  assert.equal(attempts[0], attempts[1])
+  assert.deepEqual(attempts[0].visionImages, original.visionImages)
+  assert.equal(attempts[0].extractedText, original.extractedText)
+  assert.equal(progress.filter((snapshot) => snapshot.message.includes('自动恢复')).length, 1)
+})
+
 test('HTTP-200 provider busy errors retry the identical chunk once after a short backoff without stream fallback', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   for (const succeeds of [true, false]) {

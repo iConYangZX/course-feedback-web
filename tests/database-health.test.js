@@ -135,7 +135,7 @@ function healthRoute(pool, monitor, configured = true) {
     databasePool: pool, databaseHealth: monitor,
     DATABASE_URL: configured ? 'configured-but-not-exposed' : '',
     DATA_DIR: '/test-data', LEGACY_DATA_DIR: '/legacy-data',
-    SERVER_REVISION: 'test-revision', PUBLIC_MODE: true, proxyAgent: null,
+    SERVER_REVISION: 'test-revision', PUBLIC_MODE: true, PERSONAL_MODE: false, proxyAgent: null,
     getAIConfig: () => ({ provider: 'custom', model: 'fixture', apiKey: 'not-returned' }),
     getAccessSession: () => null, isAccessRequired: () => true,
     getSessionDailyLimit: () => 10, getSafeSessionUser: () => null, getUsageInfoForSession: () => null

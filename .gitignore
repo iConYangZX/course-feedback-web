@@ -4,3 +4,7 @@ node_modules.broken-*/
 .DS_Store
 data/
 scripts/ocr_image
+
+output/
+
+.playwright-cli/

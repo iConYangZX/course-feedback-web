@@ -28,7 +28,7 @@ async function harness(t, overrides = {}) {
   const cache = new Map()
   let parsedCount = 0
   const secondParsed = deferred()
-  const dependencies = {
+  const dependencies = { ...require('../lib/courseware-evidence'),
     app, crypto, GenerationProgress, ...compactFeedback, normalizeAIProviderError,
     upload: multer({ storage: multer.memoryStorage() }),
     console: { error() {} },
@@ -102,7 +102,7 @@ test('concurrent 20-student reconnects during stored-material loading share one 
       readCalls += 1
       enteredRead.resolve()
       await releaseRead.promise
-      return { originalname: 'stored-lesson.txt', mimetype: 'text/plain', buffer: Buffer.from('第85页：直线距离与对称。') }
+      return { originalname: 'stored-lesson.txt', mimetype: 'text/plain', buffer: Buffer.from('第85页：直线距离。第86页：点的对称。') }
     }
   })
   t.after(() => releaseRead.resolve())
@@ -132,7 +132,7 @@ test('concurrent 20-student reconnects during stored-material loading share one 
 test('a 14-student request ID cannot replay another chapter, grade, or different attachment', async (t) => {
   const api = await harness(t)
   const input = payload(14, 'content-bound-request')
-  const file = { name: 'same-name.txt', text: 'AAAA：直线课件' }
+  const file = { name: 'same-name.txt', text: '第85页：AAAA直线。第86页：点的对称。' }
   const initial = await api.request(input, [file])
   assert.equal(initial.result.feedbacks.length, 14)
   assert.equal(api.calls.length, 5)
@@ -141,7 +141,7 @@ test('a 14-student request ID cannot replay another chapter, grade, or different
   const variants = [
     [{ ...input, selectedPdfPages: [103, 104], selectedCoursewareLecture: { title: '圆的方程', startPage: 103, endPage: 104 } }, file],
     [scoreChanged, file],
-    [input, { ...file, text: 'BBBB：新课课件' }]
+    [input, { ...file, text: '第85页：BBBB新课。第86页：点的对称。' }]
   ]
   for (const [changed, attachment] of variants) {
     const response = await api.request(changed, [attachment])
@@ -175,7 +175,7 @@ test('a failed usage write preserves completed feedback and reconnects without a
     }
   })
   const input = payload(20, 'completed-with-storage-outage')
-  const file = { name: 'lesson.txt', text: '第85页：点到直线的距离和点的对称。' }
+  const file = { name: 'lesson.txt', text: '第85页：点到直线的距离。第86页：点的对称。' }
   const initial = await api.request(input, [file])
   assert.equal(initial.result.error, undefined, 'a usage persistence failure cannot discard successful AI output')
   assert.equal(initial.result.partial, false)

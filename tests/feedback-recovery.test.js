@@ -14,7 +14,8 @@ const constantDeclarations = [...source.matchAll(/^const ([A-Z][A-Z0-9_]*FEEDBAC
   .map((match) => `const ${match[1]} = ${match[2]}`)
 
 function load(requestAI) {
-  const requested = ['requestFeedbacks', 'requestFeedbackBatch', 'matchFeedbacksByStudent', 'assertCompleteFeedbacks']
+  const requested = ['requestFeedbacks', 'requestFeedbackBatch', 'matchFeedbacksByStudent', 'assertCompleteFeedbacks',
+    'hasConflictingFeedbackStudentName', 'sanitizeFeedbackStudentNames', 'normalizeFeedbacks']
   const included = new Set()
   function include(name) {
     if (name === 'requestAI' || included.has(name)) return
@@ -219,4 +220,200 @@ test('name matching rejects unknown explicit IDs and ambiguous names without con
   assert.equal(matches.get('b').feedback, '仅属于b')
   assert.equal(matches.get('c').feedback, '唯一姓名可匹配')
   assert.equal(new Set(matches.values()).size, matches.size)
+})
+
+for (const [label, invalidItems] of [
+  ['a correct ID with a conflicting nonempty name', [
+    { studentId: 's1', name: '合成学生2', feedback: 'wrong-student' },
+    { name: '合成学生1', feedback: 'must-not-bypass-conflict' }
+  ]],
+  ['a duplicate provider ID', [
+    { studentId: 's1', name: '合成学生1', feedback: 'first-duplicate' },
+    { studentId: 's1', name: '合成学生1', feedback: 'second-duplicate' },
+    { name: '合成学生1', feedback: 'must-not-bypass-conflict' }
+  ]],
+  ['duplicate name-only provider entries', [
+    { name: '合成学生1', feedback: 'first-duplicate' },
+    { name: '合成学生1', feedback: 'second-duplicate' }
+  ]]
+]) {
+  test(`two-student partial recovery rejects ${label} and only regenerates the invalid student`, async () => {
+    const calls = []
+    const api = load(async (payload) => {
+      calls.push(payload.students.map((student) => student.id))
+      if (calls.length === 1) return completed([...invalidItems, itemFor(payload.students[1], 'keep-s2')])
+      assert.deepEqual(payload.students.map((student) => student.id), ['s1'])
+      // Correct unique IDs remain compatible with providers that omit name.
+      return completed([{ studentId: 's1', feedback: 'recovered-s1' }])
+    })
+    const result = await api.requestFeedbacks(payloadFor(2), material, config)
+    assert.deepEqual(calls, [['s1', 's2'], ['s1']])
+    assert.equal(result.partial, false)
+    assert.deepEqual(result.feedbacks.map(({ studentId, name, feedback }) => ({ studentId, name, feedback })), [
+      { studentId: 's1', name: '合成学生1', feedback: 'recovered-s1' },
+      { studentId: 's2', name: '合成学生2', feedback: 'keep-s2' }
+    ])
+  })
+}
+
+for (const count of [2, 14, 20]) {
+  test(`${count} students preserve same-name ambiguity across batches and only recover missing identities`, async () => {
+    const payload = payloadFor(count)
+    payload.students[0].name = '同名学生'
+    payload.students[count - 1].name = '同名学生'
+    const repeatedIds = new Set(['s1', `s${count}`])
+    const attempts = new Map()
+    const calls = []
+    const progress = []
+    const api = load(async (requested) => {
+      calls.push(requested.students.map((student) => student.id))
+      return completed(requested.students.map((student) => {
+        const attempt = (attempts.get(student.id) || 0) + 1
+        attempts.set(student.id, attempt)
+        if (repeatedIds.has(student.id)) {
+          assert.equal(student.requiresFeedbackId, true, 'original roster ambiguity survives singleton recovery')
+          if (attempt === 1) return { name: student.name, feedback: 'ambiguous-name-must-not-be-used' }
+        }
+        return itemFor(student, `confirmed-${student.id}`)
+      }))
+    })
+    const result = await api.requestFeedbacks(payload, material, config, (event) => progress.push(event))
+    assert.equal(result.partial, false)
+    assert.equal(result.feedbacks.length, count)
+    for (const student of payload.students) {
+      assert.equal(attempts.get(student.id), repeatedIds.has(student.id) ? 2 : 1,
+        'completed students must never be regenerated')
+      assert.equal(result.feedbacks.find((item) => item.studentId === student.id).feedback, `confirmed-${student.id}`)
+      assert.equal(Object.hasOwn(student, 'requiresFeedbackId'), false, 'teacher roster is not mutated')
+    }
+    assert.ok(calls.filter((batch) => batch.length === 1).some((batch) => batch[0] === 's1'))
+    assert.ok(calls.filter((batch) => batch.length === 1).some((batch) => batch[0] === `s${count}`))
+    assert.ok(progress.flatMap((event) => event.feedbacks || [])
+      .every((item) => !item.feedback.includes('ambiguous-name-must-not-be-used')))
+  })
+}
+
+test('strict matching accepts omitted or blank names only with unique matching IDs', () => {
+  const api = load(async () => { throw new Error('provider must not be called') })
+  const roster = students(2)
+  const matches = api.matchFeedbacksByStudent(roster, [
+    { studentId: 's1', feedback: 'no-name' },
+    { studentId: 's2', name: '  ', feedback: 'blank-name' }
+  ])
+  assert.equal(matches.get('s1').feedback, 'no-name')
+  assert.equal(matches.get('s2').feedback, 'blank-name')
+  assert.equal(api.matchFeedbacksByStudent([
+    { id: 's1', name: '甲' }, { id: 's1', name: '乙' }
+  ], [{ studentId: 's1', feedback: 'duplicate-roster-id' }]).size, 0)
+})
+
+for (const field of ['feedback', 'performanceText', 'personalizedRemark', 'learningSuggestion']) {
+  test(`a foreign student name in ${field} is rejected before progress, and only that student is retried`, async () => {
+    const calls = [], progress = []
+    const payload = { ...payloadFor(2), students: [{ id: 's1', name: '张三' }, { id: 's2', name: '李四' }] }
+    const api = load(async (requested) => {
+      calls.push(requested.students.map((student) => student.id))
+      if (calls.length === 1) {
+        const wrong = { ...itemFor(requested.students[0], '张三的真实反馈'), templateFields: {} }
+        if (field === 'feedback') wrong.feedback = '李四今天主动举手三次。'
+        else wrong.templateFields[field] = '李四今天主动举手三次。'
+        return completed([wrong, itemFor(requested.students[1], 'keep-s2')])
+      }
+      return completed([itemFor(requested.students[0], 'recovered-s1')])
+    })
+    const result = await api.requestFeedbacks(payload, material, config, (event) => progress.push(event))
+    assert.deepEqual(calls, [['s1', 's2'], ['s1']])
+    assert.deepEqual(result.feedbacks.map((item) => item.feedback), ['recovered-s1', 'keep-s2'])
+    assert.ok(progress.flatMap((event) => event.feedbacks || []).every((item) => !JSON.stringify(item).includes('主动举手三次')))
+  })
+}
+
+for (const count of [14, 20]) {
+  test(`${count} students catch cross-batch foreign names while preserving shared and containing names`, async () => {
+    const payload = payloadFor(count)
+    payload.students[0].name = '张三丰'
+    payload.students[1].name = '同名学生'
+    payload.students[3].name = '张三'
+    payload.students[count - 1].name = '同名学生'
+    const rosterSnapshot = payload.students.map(({ id, name }) => ({ id, name }))
+    const attempts = new Map(), progress = []
+    const api = load(async (requested) => {
+      assert.deepEqual(requested.feedbackIdentityRoster, rosterSnapshot, 'all batches and recovery keep the full identity snapshot')
+      return completed(requested.students.map((student) => {
+        const attempt = (attempts.get(student.id) || 0) + 1
+        attempts.set(student.id, attempt)
+        const result = itemFor(student, `${student.name}：confirmed-${student.id}`)
+        if (attempt === 1 && student.id === 's3') {
+          result.templateFields = { performanceText: '同名学生的反馈不能移给其他学生。' }
+        }
+        if (attempt === 1 && student.id === 's4') result.feedback = '张三丰的反馈不能移给张三。'
+        return result
+      }))
+    })
+    const result = await api.requestFeedbacks(payload, material, config, (event) => progress.push(event))
+    assert.equal(result.partial, false)
+    assert.equal(result.feedbacks.length, count)
+    for (const student of payload.students) {
+      assert.equal(attempts.get(student.id), ['s3', 's4'].includes(student.id) ? 2 : 1)
+      assert.equal(result.feedbacks.find((item) => item.studentId === student.id).feedback, `${student.name}：confirmed-${student.id}`)
+    }
+    assert.ok(progress.flatMap((event) => event.feedbacks || []).every((item) => !JSON.stringify(item).includes('不能移给')))
+    assert.equal(Object.hasOwn(payload, 'feedbackIdentityRoster'), false, 'original teacher payload is unchanged')
+  })
+
+  test(`${count}-student manual partial retry retains original duplicate-name and foreign-name context`, async () => {
+    const fullRoster = students(count)
+    fullRoster[0].name = fullRoster[count - 1].name = '同名学生'
+    fullRoster[1].name = '张三丰'
+    const payload = { ...payloadFor(1), students: [fullRoster[0]], feedbackIdentityRoster: fullRoster }
+    const calls = []
+    const api = load(async (requested) => {
+      calls.push(requested.students.map((student) => student.id))
+      assert.equal(requested.students[0].requiresFeedbackId, true)
+      assert.equal(requested.feedbackIdentityRoster.length, count)
+      if (calls.length === 1) return completed([{ name: '同名学生', feedback: 'ambiguous-name' }])
+      if (calls.length === 2) return completed([itemFor(requested.students[0], '张三丰的备注不可串给当前学生。')])
+      return completed([itemFor(requested.students[0], 'confirmed-only-missing-s1')])
+    })
+    const result = await api.requestFeedbacks(payload, material, config)
+    assert.deepEqual(calls, [['s1'], ['s1'], ['s1']])
+    assert.equal(result.feedbacks.length, 1)
+    assert.equal(result.feedbacks[0].feedback, 'confirmed-only-missing-s1')
+  })
+}
+
+test('whole-class feedback may mention classmates and remains one request', async () => {
+  const payload = { ...payloadFor(2), feedbackScope: 'class' }
+  let calls = 0
+  const api = load(async (requested) => {
+    calls += 1
+    return completed(requested.students.map((student) => itemFor(student, '合成学生1与合成学生2参与了本节课程。')))
+  })
+  const result = await api.requestFeedbacks(payload, material, config)
+  assert.equal(result.feedbacks.length, 2)
+  assert.equal(calls, 1)
+})
+
+test('containing names are matched longest-first and single-character names do not trigger broad false alarms', () => {
+  const api = load(async () => { throw new Error('provider must not be called') })
+  const roster = [{ id: 'a', name: '张三丰' }, { id: 'b', name: '张三' }, { id: 'c', name: '方' }]
+  assert.equal(api.hasConflictingFeedbackStudentName({ feedback: '张三丰认真学习方程。' }, roster[0], roster), false)
+  assert.equal(api.hasConflictingFeedbackStudentName({ feedback: '张三认真学习方程。' }, roster[1], roster), false)
+  assert.equal(api.hasConflictingFeedbackStudentName({ feedback: '张三丰认真学习。' }, roster[1], roster), true)
+  assert.equal(api.hasConflictingFeedbackStudentName({ feedback: '张三认真学习。' }, roster[0], roster), true)
+  assert.equal(api.hasConflictingFeedbackStudentName({ feedback: '张三丰与张三一起完成。' }, roster[0], roster), true)
+  assert.equal(api.sanitizeFeedbackStudentNames('张三丰认真学习方程。', roster[0], roster), '张三丰认真学习方程。')
+})
+
+test('normalization never disguises another student’s prose by renaming it or diverges from image fields', () => {
+  const api = load(async () => { throw new Error('provider must not be called') })
+  const roster = [{ id: 's1', name: '张三' }, { id: 's2', name: '李四' }]
+  const text = '李四今天主动举手三次。'
+  const item = { studentId: 's1', name: '张三', feedback: text, templateFields: { performanceText: text } }
+  assert.equal(api.hasConflictingFeedbackStudentName(item, roster[0], roster), true)
+  // Such an item cannot pass requestFeedbackBatch. If old stored content is
+  // normalized, keep the evidence visible instead of silently falsifying it.
+  const normalized = api.normalizeFeedbacks([item], [roster[0]], { students: roster })[0]
+  assert.equal(normalized.feedback, text)
+  assert.equal(normalized.templateFields.performanceText, text)
 })

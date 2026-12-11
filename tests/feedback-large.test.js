@@ -2,6 +2,8 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
+const crypto = require('node:crypto')
+const { AsyncLocalStorage } = require('node:async_hooks')
 const { createCoursewareSummary } = require('../lib/courseware-summary')
 const { readAIResponseText } = require('../lib/ai-response-stream')
 const { normalizeAIProviderError } = require('../lib/ai-provider-error')
@@ -10,7 +12,8 @@ const compactFeedback = require('../lib/compact-feedback')
 // Exercise the production orchestration without starting the app or loading credentials.
 const source = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8')
 function load(names, dependencies = {}) {
-  dependencies = { normalizeAIProviderError, ...compactFeedback, ...dependencies }
+  names = [...new Set([...names, 'activeGenerationContext', 'throwIfGenerationStopped', 'combineGenerationSignal', 'runWithGenerationContext'])]
+  dependencies = { ...require('../lib/courseware-evidence'), crypto, generationContext: new AsyncLocalStorage(), normalizeAIProviderError, ...compactFeedback, ...dependencies }
   const declarations = names.map((name) => {
     const match = source.match(new RegExp(`^(?:async )?function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?^\\}`, 'm'))
     assert.ok(match, `production function ${name} exists`)
@@ -41,7 +44,8 @@ test('32 pages are summarized once in six groups before four complete student ba
   const batches = []
   const api = load([
     ...parserNames, 'getCoursewareVisionImages', 'prepareFeedbackCourseware', 'requestFeedbacks',
-    'requestFeedbackBatch', 'buildFeedbackBatchPayload', 'assertCompleteFeedbacks', 'matchFeedbacksByStudent'
+    'requestFeedbackBatch', 'buildFeedbackBatchPayload', 'assertCompleteFeedbacks', 'matchFeedbacksByStudent',
+    'getFeedbackIdentityRoster', 'hasConflictingFeedbackStudentName', 'escapeRegExp'
   ], {
     createCoursewareSummary, FEEDBACK_BATCH_SIZE: 5, FEEDBACK_BATCH_CONCURRENCY: 3,
     requestTeachingTextAI: async (prompt, config, options) => {
@@ -75,7 +79,7 @@ test('32 pages are summarized once in six groups before four complete student ba
 
 test('feedback and image-summary entry points request streaming and consume real SSE', async () => {
   const calls = []
-  const images = [{ dataUrl: 'data:image/jpeg;base64,synthetic-image' }]
+  const images = [{ name: 'selected-book-page-85.jpg', pageNumber: 85, dataUrl: 'data:image/jpeg;base64,synthetic-image' }]
   const resultText = JSON.stringify({ feedbacks: [{ studentId: 'student-1', name: '合成同学', feedback: '完成' }] })
   const api = load([...parserNames, 'requestAI', 'requestChatCompatible', 'requestOpenAI', 'sendChatCompatibleRequest', 'requestChatText', 'requestOpenAIText', 'hasCoursewareVisionImages', 'getCoursewareVisionImages'], {
     readAIResponseText,
@@ -101,8 +105,12 @@ test('feedback and image-summary entry points request streaming and consume real
   assert.equal(calls[1].body.max_tokens, 16000, 'custom chat receives the increased recovery budget')
   assert.equal(calls[0].body.input[0].content[0].image_url, images[0].dataUrl)
   assert.equal(calls[1].body.messages[1].content[0].image_url.url, images[0].dataUrl)
-  assert.equal(calls[2].body.messages[1].content[1].image_url.url, images[0].dataUrl)
-  assert.equal(calls[3].body.input[0].content[1].image_url, images[0].dataUrl)
+  assert.equal(calls[2].body.messages[1].content.find((part) => part.type === 'image_url').image_url.url, images[0].dataUrl)
+  const responseContent = calls[3].body.input[0].content
+  const responseImage = responseContent.find((part) => part.type === 'input_image')
+  assert.equal(responseImage.image_url, images[0].dataUrl)
+  assert.equal(responseImage.detail, 'high')
+  assert.ok(responseContent.some((part) => part.type === 'input_text' && part.text.includes(images[0].name) && part.text.includes('实际第 85 页')))
 })
 
 function retryApi(fetch) {
